@@ -5,7 +5,7 @@
 ![Version](https://img.shields.io/badge/version-v1.0.0-success)
 [![GitHub](https://img.shields.io/badge/GitHub-Longqi789%2Fdsh--Better--Agents--Collaboration-181717?logo=github)](https://github.com/Longqi789/dsh-Better-Agents-Collaboration)
 
-> 让 DeepSeek Harness Desktop 的多 Agent 协作从「不主动、不明显」变成「每个任务先评审、该出手时就出手」。
+> 让 DeepSeek Harness Desktop 的多 Agent 协作从「不主动、不明显」变成「每个任务先评审并及时调用」。
 
 **English overview** — A plugin for DeepSeek Harness Desktop that reviews every new user task with a Pro-tier model, routes it across three tiers (L0: keep the current model / L1: switch to a worker model such as Flash and solve solo / L2: switch to an orchestrator model and dispatch subagents with a shared progress file), and shows the routing verdict as a notice right inside the conversation. Three role models are configurable from a dedicated Settings page, and a right-sidebar **Multi-Agent Board** shows the plan, live subagent statuses, the artifact index and the shared progress log.
 
