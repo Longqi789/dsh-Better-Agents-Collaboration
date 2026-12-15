@@ -2,14 +2,16 @@
 //
 // 能力：
 //   1. 每一轮新的用户输入先用「评审模型」（默认自动识别 Pro 级模型）评审是否需要多 Agent 协作；
-//   2. L0 无需多Agent → 沿用当前模型直接执行，只给对话里追加一条结论 notice；
+//   2. L0 无需多Agent → 沿用当前模型直接执行，仅发布独立结果卡所需的运行时记录；
 //   3. L1 简单任务 → 切到「工作模型」（默认自动识别 Flash 级）单干；
 //   4. L2 复杂任务 → 切到「编排模型」（默认自动识别 Pro 级），注入编排指令 + 共享进度文件；
 //   5. 自动记录子 Agent 生命周期到共享进度文件。
 //
-// 机制：监听 agent/pre-step waterfall；对需要切换模型的轮次返回 reject（本轮自然 blocked 结束、
-// 原消息不会被写入会话），等 agent idle 后用 agent.model.select() 切模型 + agent.followup() 重投
-// 原始用户消息，并在重投轮的 pre-step 再追加路由结论 + 执行指令两条 notice 消息。
+// 机制：监听 agent/pre-step waterfall；评审结果写入按会话隔离的动态 systemPrompt.context。
+// 结构化评审记录随 runtime-context snapshot 持久化，Client 据此渲染独立的评审结果卡；
+// 模型专用指令也在同一上下文中（不是 user/source.kind=user，不产生可见用户消息）。
+// 对需要切换模型的轮次返回 reject（原消息不写入会话），等 agent idle 后用
+// agent.model.select() 切模型 + agent.followup() 重投原始用户消息，重投轮只装载当前路由上下文。
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -17,9 +19,11 @@ import { randomUUID } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
 
 export const name = 'better-agents-collaboration'
-export const inject = ['agents', 'llm']
+export const inject = ['agents', 'llm', 'systemPrompt']
 
 const LOG_PREFIX = '[dsh-Better-Agents-Collaboration]'
+const ROUTE_CONTEXT_NAME = 'better-agents-collaboration:route'
+const ROUTE_RECORD_PREFIX = 'BA_COLLAB_ROUTE_V1 '
 const DEFAULT_SKIP_PATTERNS = '^(hi|hello|hey|你好|您好|嗨|在吗|谢谢|感谢|多谢|thanks|thank you|thx|ok|okay|好的|好|嗯|嗯嗯|行|可以|收到|明白|了解|继续|继续吧|继续执行|go on|continue)[!！。.~～,，?？\\s]*$'
 
 export const Config = z.object({
@@ -129,16 +133,6 @@ function collectText(messages) {
   return parts.join('\n')
 }
 
-function makeNotice(text, summary) {
-  const brief = clip(oneLine(summary || text), 110)
-  return {
-    id: randomUUID(),
-    role: 'user',
-    content: [{ type: 'text', text: String(text) }],
-    source: { kind: 'better-agents-collaboration', form: 'notice', summary: brief },
-  }
-}
-
 // ────────────────────────────── 插件入口 ──────────────────────────────
 
 export function apply(ctx, config = {}) {
@@ -147,6 +141,7 @@ export function apply(ctx, config = {}) {
     reviewedIds: new Set(),
     redrive: new Map(),
     cwdBySession: new Map(),
+    reviews: new Map(),
     disposed: false,
   }
 
@@ -513,7 +508,7 @@ export function apply(ctx, config = {}) {
     return { level, reason, plan }
   }
 
-  // ───────── 结论文案 ─────────
+  // ───────── 模型专用指令 ─────────
   function planLines(plan) {
     const out = []
     plan.forEach((p, i) => {
@@ -522,86 +517,28 @@ export function apply(ctx, config = {}) {
     return out
   }
 
-  function formatFailureNotice(err, selection, timeoutMs) {
-    let msg = String(err?.message || err || '未知错误')
-    if (err?.name === 'TimeoutError') msg = `评审超时（${timeoutMs}ms）`
-    return [
-      '【多Agent协作增强 · 评审未完成】',
-      `原因：${clip(msg, 120)}`,
-      `已按保守策略沿用当前模型 ${labelOf(selection)} 继续执行。`,
-    ].join('\n')
-  }
-
-  function formatL0Notice(verdict, selection) {
-    return [
-      '【多Agent协作增强 · 路由结论】',
-      '评审结论：不需要多Agent协作（L0 · 直接处理）',
-      `理由：${verdict.reason}`,
-      `执行模型：沿用当前模型 ${labelOf(selection)}`,
-    ].join('\n')
-  }
-
-  function formatAdviceNotice(verdict, selection, roles) {
-    const levelText = {
-      L0: '不需要多Agent协作（L0 · 直接处理）',
-      L1: '简单任务，建议交给工作模型单干（L1 · 单干模式）',
-      L2: '需要多Agent协作（L2 · 编排模式）',
-    }[verdict.level]
-    const lines = [
-      '【多Agent协作增强 · 路由评审（仅建议，未切换模型）】',
-      `评审建议：${levelText}`,
-      `理由：${verdict.reason}`,
-    ]
-    if (verdict.level === 'L1') {
-      lines.push(`建议执行模型：工作模型 ${labelOf(roles.worker)}`)
-    } else if (verdict.level === 'L2') {
-      lines.push(`建议执行模型：编排模型 ${labelOf(roles.orchestrator)}；子 Agent 使用工作模型 ${labelOf(roles.worker)}`)
-      if (verdict.plan.length) lines.push(`建议分工：\n${planLines(verdict.plan).join('\n')}`)
-    }
-    lines.push(`当前模式：仅建议（advice）。实际仍由当前模型 ${labelOf(selection)} 继续执行。`)
-    return lines.join('\n')
-  }
-
-  function formatRouteNotice({ verdict, selection, target, roleName, same, worker, progressPath, verbose }) {
-    let levelText
-    if (verdict.level === 'L1') levelText = '简单任务，交由工作模型单干（L1 · 单干模式）'
-    else levelText = '需要多Agent协作（L2 · 编排模式）'
-    const lines = [
-      '【多Agent协作增强 · 路由结论】',
-      `评审结论：${levelText}`,
-      `理由：${verdict.reason}`,
-    ]
-    if (same) {
-      lines.push(`执行模型：沿用当前模型 ${labelOf(selection)}（${roleName}与当前模型一致）`)
-    } else {
-      const extra = verdict.level === 'L2' ? `；子 Agent 建议使用工作模型 ${labelOf(worker)}` : ''
-      lines.push(`执行模型：已从 ${labelOf(selection)} 切换为 ${roleName} ${labelOf(target)}${extra}`)
-    }
-    if (verdict.level === 'L2') {
-      if (verbose && verdict.plan.length) lines.push(`分工建议：\n${planLines(verdict.plan).join('\n')}`)
-      lines.push(progressPath ? `共享进度文件：${progressPath}` : '共享进度文件：未启用（无法确定工作目录）')
-    }
-    return lines.join('\n')
-  }
-
-  function buildInstruction({ verdict, target, worker, progressPath, maxSubagents }) {
+  function buildInstruction({ verdict, target, worker, same, progressPath, maxSubagents }) {
     if (verdict.level === 'L1') {
       return [
         '[执行指令 · L1 单干模式 · 多Agent协作增强插件注入]',
-        `本任务经评审判定为简单任务，执行模型已切换为工作模型（${labelOf(target)}）。`,
+        `本轮路由评审结论为 L1，由工作模型 ${labelOf(target)} 单干。${same ? '当前对话模型与该工作模型一致，沿用当前模型。' : '本轮已切换到该工作模型。'}请直接完成用户任务。`,
         '要求：',
         '1. 请直接、独立完成用户任务；不要调用 subagent / subagent_fork 等多 Agent 协作工具（除非用户明确要求）。',
         '2. 保持步骤精简，不要过度设计；完成后给出简洁、可交付的结果。',
-        '3. 本提示是插件注入的执行指令，不是用户原文；用户任务以对话中上方的用户消息为准。',
+        '3. 本提示是插件注入的执行指令，不是用户原文；用户任务以上方对话中的用户消息为准。',
       ].join('\n')
     }
     const max = Math.max(1, Math.round(maxSubagents))
+    const roleLabel = same
+      ? '当前对话模型与该编排模型一致，沿用当前模型。'
+      : '本轮已切换到该编排模型。'
     const lines = [
       '[编排指令 · L2 多Agent协作模式 · 多Agent协作增强插件注入]',
-      `你是本任务的主编排者，当前编排模型为 ${labelOf(target)}。请按以下流程执行用户任务：`,
+      `你是本任务的主编排者，当前编排模型为 ${labelOf(target)}。${roleLabel}请按以下流程执行用户任务：`,
       '',
-      `1. 参考上方的路由结论与分工建议（可结合实际微调）。`,
+      '1. 读取上方插件路由记录中的 reason 与 plan，结合实际情况拆分工作（可微调建议分工）。',
     ]
+    if (verdict.plan.length) lines.push('   建议分工：', ...planLines(verdict.plan))
     if (progressPath) {
       lines.push(
         `2. 共享进度文件（绝对路径）：${progressPath}`,
@@ -619,43 +556,95 @@ export function apply(ctx, config = {}) {
         : '   - 完成后向主编排者汇报结果摘要与产物路径。',
       `5. 同时最多并行 ${max} 个子 Agent；简单子任务可以自己直接完成。`,
       '6. 收尾时读取共享进度文件与产物索引，核对验收标准，给出完整、可交付的最终结果。',
-      '7. 本提示是插件注入的编排指令，不是用户原文；用户任务以对话中上方的用户消息为准。',
+      '7. 本提示是插件注入的编排指令，不是用户原文；用户任务以上方对话中的用户消息为准。',
     )
     return lines.join('\n')
   }
 
-  // ───────── 预步骤主逻辑 ─────────
-  async function handlePreStep(payload, base) {
-    if (base?.kind === 'reject') return base
-    if (!getBool('enabled', true)) return base
-    if (payload?.signal?.aborted) return base
-    const agent = payload?.agent
-    const session = agent?.session
-    if (!session?.id) return base
+  // ───────── 评审记录、上下文与预步骤主逻辑 ─────────
+  function makeRouteRecord(extra) {
+    return {
+      v: 1,
+      id: randomUUID(),
+      at: Date.now(),
+      mode: 'auto',
+      status: 'ok',
+      level: null,
+      reason: '',
+      error: '',
+      plan: [],
+      selection: '（未知模型）',
+      roleName: null,
+      target: null,
+      worker: null,
+      same: null,
+      switched: false,
+      progressPath: null,
+      showPlan: false,
+      ...extra,
+    }
+  }
+
+  function forgetRoute(sid, recordId) {
+    const entry = state.reviews.get(sid)
+    if (entry && (!recordId || entry.record.id === recordId)) state.reviews.delete(sid)
+  }
+
+  function publishRoute(sid, record, instruction) {
+    const lines = [
+      '[多Agent协作增强 · 插件内部上下文（不是用户原文）]',
+      '以下结构化记录由插件根据本轮路由评审生成，不是用户原文；请结合它执行用户请求。',
+      ROUTE_RECORD_PREFIX + JSON.stringify(record),
+    ]
+    if (instruction) {
+      lines.push('', instruction)
+    } else if (record.status === 'failed') {
+      lines.push('', '评审未完成，插件已按 fail-open 策略沿用当前模型；请直接继续完成用户请求，不要因此阻塞。')
+    } else if (record.mode === 'advice') {
+      lines.push('', '本轮是仅建议模式：未切换模型，也没有额外执行指令；请沿用当前模型按用户请求正常执行。')
+    } else if (record.status === 'no-target') {
+      lines.push('', '评审建议的目标模型不可用，插件已沿用当前模型；请直接继续完成用户请求。')
+    } else if (record.level === 'L0') {
+      lines.push('', '评审判定为 L0：不需要多 Agent 协作，沿用当前模型直接完成用户请求。')
+    }
+    rememberMap(state.reviews, sid, { modelText: lines.join('\n'), record })
+    debug(`路由评审已发布：session=${shortId(sid)} id=${shortId(record.id)} status=${record.status} level=${record.level || '-'}`)
+  }
+
+async function handlePreStep(payload, base) {
+  if (base?.kind === 'reject') return base
+  const agent = payload?.agent
+  const session = agent?.session
+  if (!getBool('enabled', true)) {
+    // 停用后不留下上一任务的路由/指令；重新启用也不应让旧记录复活。
+    if (session?.id) forgetRoute(session.id)
+    return base
+  }
+  if (payload?.signal?.aborted) return base
+  if (!session?.id) return base
     const header = session.header || {}
     if (header.origin === 'subagent') return base
     if (Number(payload.step) !== 1) return base
     const claimed = Array.isArray(payload.messages) ? payload.messages : []
     if (!claimed.length) return base
 
-    // A. 重投轮：把路由结论文案与执行指令以 notice 附上
-    let redriveEntry = null
+    // A. 重投轮：模型已切换，保留 pre-step 生成的路由上下文；不再追加可见消息，也不再评审一次。
+    let isRedrive = false
     for (const m of claimed) {
-      const e = state.redrive.get(m?.id)
-      if (e) { redriveEntry = e; break }
+      if (state.redrive.has(m?.id)) isRedrive = true
     }
-    if (redriveEntry) {
+    if (isRedrive) {
       for (const m of claimed) state.redrive.delete(m?.id)
-      const messages = [...(base.messages || []), ...(redriveEntry.carry || []), redriveEntry.notice, redriveEntry.instruction]
-      return { ...base, messages }
+      return base
     }
 
-    // B. 新的人类输入
+    // B. 新的人类输入。先清除本会话上一任务的上下文，避免短消息或跳过评审时沿用旧指令。
     const human = claimed.filter(m => m?.role === 'user' && m?.source?.kind === 'user')
     if (!human.length) return base
     const fresh = human.filter(m => !state.reviewedIds.has(m?.id))
     for (const m of fresh) remember(state.reviewedIds, m.id)
     if (!fresh.length) return base
+    forgetRoute(session.id)
     const text = collectText(fresh).trim()
     if (!text) return base
     const rawMode = getStr('mode', 'auto')
@@ -688,46 +677,74 @@ export function apply(ctx, config = {}) {
     }
 
     if (reviewError || !verdict) {
-      const notice = makeNotice(
-        formatFailureNotice(reviewError, selection, timeoutMs),
-        `评审未完成，沿用当前模型 ${labelOf(selection)}`,
-      )
-      return { ...base, messages: [...(base.messages || []), notice] }
+      const message = String(reviewError?.message || reviewError || '未知错误')
+      const record = makeRouteRecord({
+        mode,
+        status: 'failed',
+        error: clip(message, 300),
+        selection: labelOf(selection),
+      })
+      publishRoute(session.id, record)
+      return base
+    }
+
+    function configuredLabel(sel) {
+      return sel?.provider && sel?.model ? labelOf(sel) : null
     }
 
     if (mode === 'advice') {
-      const notice = makeNotice(
-        formatAdviceNotice(verdict, selection, roles),
-        `路由建议（仅建议）：${verdict.level} · ${clip(verdict.reason, 70)}`,
-      )
-      return { ...base, messages: [...(base.messages || []), notice] }
+      const suggested = verdict.level === 'L1' ? roles.worker : verdict.level === 'L2' ? roles.orchestrator : null
+      const configured = suggested?.provider && suggested?.model ? suggested : null
+      const record = makeRouteRecord({
+        mode,
+        status: 'ok',
+        level: verdict.level,
+        reason: verdict.reason,
+        plan: verdict.level === 'L2' ? verdict.plan : [],
+        selection: labelOf(selection),
+        roleName: verdict.level === 'L1' ? '工作模型' : verdict.level === 'L2' ? '编排模型' : null,
+        target: configuredLabel(configured),
+        worker: verdict.level === 'L2' ? configuredLabel(roles.worker) : null,
+        same: configured ? sameSelection(selection, configured) : null,
+        showPlan: verdict.level === 'L2' && verdict.plan.length > 0,
+      })
+      publishRoute(session.id, record)
+      return base
     }
 
     if (verdict.level === 'L0') {
-      const notice = makeNotice(
-        formatL0Notice(verdict, selection),
-        `路由结论：L0 无需多Agent · ${clip(verdict.reason, 70)}`,
-      )
-      return { ...base, messages: [...(base.messages || []), notice] }
+      const record = makeRouteRecord({
+        mode,
+        status: 'ok',
+        level: verdict.level,
+        reason: verdict.reason,
+        selection: labelOf(selection),
+      })
+      publishRoute(session.id, record)
+      return base
     }
 
     // L1 / L2 → 需要选目标模型
     const target = verdict.level === 'L1' ? roles.worker : roles.orchestrator
     const roleName = verdict.level === 'L1' ? '工作模型' : '编排模型'
     if (!target?.provider || !target?.model) {
-      const notice = makeNotice(
-        [
-          '【多Agent协作增强 · 路由结论】',
-          `评审结论：${verdict.level === 'L1' ? '建议交由工作模型单干（L1）' : '建议启用多Agent协作（L2）'}`,
-          `理由：${verdict.reason}`,
-          '但当前没有可用（或无法识别）的目标模型，已沿用当前模型继续执行。',
-        ].join('\n'),
-        `路由结论：${verdict.level} · 未找到目标模型，沿用当前模型`,
-      )
-      return { ...base, messages: [...(base.messages || []), notice] }
+      const record = makeRouteRecord({
+        mode,
+        status: 'no-target',
+        level: verdict.level,
+        reason: verdict.reason,
+        plan: verdict.level === 'L2' ? verdict.plan : [],
+        selection: labelOf(selection),
+        roleName,
+        worker: verdict.level === 'L2' ? configuredLabel(roles.worker) : null,
+        showPlan: verdict.level === 'L2' && verdict.plan.length > 0,
+      })
+      publishRoute(session.id, record)
+      return base
     }
 
     let progressPath = null
+    let progressError = ''
     if (verdict.level === 'L2') {
       progressPath = progressPathForAgent(agent)
       if (progressPath) {
@@ -738,39 +755,44 @@ export function apply(ctx, config = {}) {
           orchestrator: labelOf(target),
           worker: labelOf(roles.worker),
         })
-        if (!ok) progressPath = null
+        if (!ok) {
+          progressError = '共享进度文件初始化失败'
+          progressPath = null
+        }
       }
     }
 
     const same = sameSelection(selection, target)
-    const noticeText = formatRouteNotice({
+    const instruction = buildInstruction({
       verdict,
-      selection,
       target,
-      roleName,
+      worker: roles.worker,
       same,
-      worker: roles.worker,
-      progressPath,
-      verbose,
-    })
-    const instructionText = buildInstruction({
-      verdict,
-      target,
-      worker: roles.worker,
       progressPath,
       maxSubagents: getNum('maxSubagents', 4),
     })
-    const notice = makeNotice(noticeText, `${noticeText.split('\n')[1] || `路由结论：${verdict.level}`} · ${clip(verdict.reason, 60)}`)
-    const instruction = makeNotice(instructionText, `多Agent协作增强 · ${verdict.level === 'L1' ? 'L1 单干' : 'L2 编排'}执行指令（插件自动注入）`)
-
-    if (same) {
-      return { ...base, messages: [...(base.messages || []), notice, instruction] }
-    }
+    const record = makeRouteRecord({
+      mode,
+      status: 'ok',
+      level: verdict.level,
+      reason: verdict.reason,
+      plan: verdict.level === 'L2' ? verdict.plan : [],
+      selection: labelOf(selection),
+      roleName,
+      target: labelOf(target),
+      worker: verdict.level === 'L2' ? configuredLabel(roles.worker) : null,
+      same,
+      switched: !same,
+      progressPath,
+      showPlan: verdict.level === 'L2' && verdict.plan.length > 0 && verbose,
+    })
+    publishRoute(session.id, record, instruction)
+    if (progressError) debug(`${progressError}，保留 L2 路由但按无共享进度文件处理`)
+    if (same) return base
 
     // 需要切换模型：本轮 reject（不产生任何模型调用、已 claim 的消息不会被写入会话），
     // 等 driver 自然收敛到 idle 后 select + 重投原始用户消息。
-    const carry = claimed.filter(m => !(m?.role === 'user' && m?.source?.kind === 'user'))
-    scheduleRedrive({ agent, signal: payload.signal, fresh, carry, target, notice, instruction })
+    scheduleRedrive({ agent, signal: payload.signal, fresh, target, sessionId: session.id, recordId: record.id })
     return { kind: 'reject' }
   }
 
@@ -790,25 +812,33 @@ export function apply(ctx, config = {}) {
 
   function scheduleRedrive(plan) {
     const run = async () => {
+      let handedOff = false
       try {
         await plan.agent.whenIdle()
         await new Promise(resolve => setTimeout(resolve, 0))
         if (state.disposed) return
         if (plan.signal?.aborted) {
+          forgetRoute(plan.sessionId, plan.recordId)
           debug('原轮次已被中止，取消模型切换与重投')
+          return
+        }
+        if (state.reviews.get(plan.sessionId)?.record.id !== plan.recordId) {
+          debug('路由结果已被新任务覆盖，取消过期的模型切换与重投')
           return
         }
         const message = buildRedriveMessage(plan.fresh)
         plan.agent.model.select({ provider: plan.target.provider, model: plan.target.model })
-        state.redrive.set(message.id, {
-          notice: plan.notice,
-          instruction: plan.instruction,
-          carry: plan.carry,
-          createdAt: Date.now(),
-        })
+        state.redrive.set(message.id, { createdAt: Date.now(), recordId: plan.recordId })
         plan.agent.followup(message)
+        handedOff = true
         debug(`已切换模型 ${labelOf(plan.target)} 并重投原始用户消息（id=${shortId(message.id)}）`)
       } catch (err) {
+        if (!handedOff) {
+          for (const [id, entry] of state.redrive) {
+            if (entry.recordId === plan.recordId) state.redrive.delete(id)
+          }
+          forgetRoute(plan.sessionId, plan.recordId)
+        }
         debug(`重投失败：${err?.stack || err}`)
       }
     }
@@ -829,7 +859,27 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  function routeContextText(context) {
+    // 配置热更新停用插件时，下一次上下文刷新撤回此前发布的指令与记录。
+    if (!getBool('enabled', true)) {
+      state.reviews.clear()
+      return ''
+    }
+    const sid = context?.session?.id || context?.sessionId || context?.agent?.session?.id
+    if (!sid) return ''
+    return state.reviews.get(sid)?.modelText || ''
+  }
+
   // ───────── 注册事件与生命周期 ─────────
+  // 评审结果和内部指令随运行时上下文交给模型，不写成用户消息；无评审时返回空文本会撤回旧上下文。
+  ctx.effect(() => ctx.systemPrompt.context({
+    name: ROUTE_CONTEXT_NAME,
+    order: 130,
+    interpolate: false,
+    text: (context) => routeContextText(context),
+  }))
+
+
   ctx.on('agent/pre-step', onPreStep)
   ctx.on('subagent/start', (info) => {
     try { onSubStart(info) } catch (err) { debug(`subagent/start 处理异常：${err?.message || err}`) }

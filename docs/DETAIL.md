@@ -1,12 +1,14 @@
 # dsh-Better-Agents-Collaboration · 技术细节（DETAIL）
 
-面向维护者：记录 v1.0.0 的实现依据、关键时序、自测情况与已知限制。运行环境：DeepSeek Harness Desktop 0.3.0-rc.2（Electron 44），实现核对的内核源码位于安装包 `resources/app.asar/dsh/node_modules/@deepseek-ai/`。
+面向维护者：本文档保留 v1.0.0 的历史实现依据、关键时序、实测情况与限制，并记录 v1.1.0 的独立评审结果卡与动态路由上下文。运行环境：DeepSeek Harness Desktop 0.3.0-rc.2（Electron 44），实现核对的内核源码位于安装包 `resources/app.asar/dsh/node_modules/@deepseek-ai/`。
 
-## 1. 组成
+**当前实现以 §13 为准。** §1–§4、§6 中关于向对话追加 `role=user` notice/instruction 的描述是 v1.0.0 的历史方案，已被 v1.1.0 的动态运行时上下文与只读结果卡取代。
 
-- **Host 半侧 `index.mjs`**（纯 ESM，零构建）：`export const inject = ['agents', 'llm']`、`export const Config = z.object({...})`（`@deepseek-ai/schemastery`，全部 `.volatile()` 热更新字段）、`export function apply(ctx, config)`。监听 `agent/pre-step`（waterfall）、`subagent/start`、`subagent/end`。
-- **浏览器半侧 `client.js`**：`window.__ModuleLoader__.load({ id: 'dsh-Better-Agents-Collaboration', factory(require) { ... } })`，只 `require('react')`，注册一个 `settings.section` 设置页。
-- 清单 `package.json`：`dsh.bundle.patch: ["./cordis.patch.yml"]`、`dsh.client: { platform: "web", inject: ["@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-settings", "@deepseek-ai/dsh-api-remotes"] }`、依赖 `@deepseek-ai/schemastery ^3.19.0`。
+## 1. 组成（v1.1.0）
+
+- **Host 半侧 `index.mjs`**（纯 ESM，零构建）：`export const inject = ['agents', 'llm', 'systemPrompt']`、`export const Config = z.object({...})`（`@deepseek-ai/schemastery`，全部 `.volatile()` 热更新字段）、`export function apply(ctx, config)`。监听 `agent/pre-step`（waterfall）、`subagent/start`、`subagent/end`，并通过 `ctx.systemPrompt.context` 发布按会话隔离的动态路由上下文。
+- **浏览器半侧 `client.js`**：`window.__ModuleLoader__.load({ id: 'dsh-Better-Agents-Collaboration', factory(require) { ... } })`，只 `require('react')`。注册只读评审结果卡（`uiConversation.events.register` + `conversation.chat.node` 槽位）、`settings.section` 设置页与右侧边栏分工面板。
+- 清单 `package.json`：`dsh.bundle.patch: ["./cordis.patch.yml"]`、`dsh.client: { platform: "web", inject: ["@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-settings", "@deepseek-ai/dsh-api-remotes"] }`、依赖 `@deepseek-ai/schemastery ^3.19.0`。测试脚本 `npm test` 运行 `node --test test/host.test.mjs test/client.test.mjs`。
 
 ## 2. 为什么用「reject + 重投」切模型（内核依据）
 
@@ -19,30 +21,22 @@
 - `AgentModel`（`dsh-agent/src/model-selection.ts`）：`current()` 同步读；`select({ provider, model, reasoningEffort? })` 同步 `session.append('model/selection', ...)`（约 L113-116）。内置的 `installModelSelection` 会在检测到本轮路由相对上一条 `request/header` 变化时自动插入一条 `[model changed: ...]` notice（约 L160-180）。
 - `Agent` API（`agent.ts` L168-262）：`followup(msg)` = `send(msg, 'next-turn', true)`；`steer` = next-step+wakeup；`inject` = next-step 不唤醒；`whenIdle()` 等待当前 driver `activityDone`；`wakeDriver()` 在 idle 时直接开启新 phase（running）。
 
-### 本插件的时序（目标模型 ≠ 当前模型时）
+### 路由时序（v1.1.0）
 
-1. 新用户消息到达 → 本轮 `pre-step`（step=1）→ 插件调用评审模型 → 等级 L1/L2 且目标角色模型与 `payload.modelSelection` 不同。
-2. 插件同步 `scheduleRedrive(...)`（一个 `Promise.resolve().then(run)`）后返回 `{ kind: 'reject' }` → 本轮 blocked 结束、不产生任何模型请求、原消息不写入会话。
-3. `run()`：`await agent.whenIdle()` → `setTimeout 0` → 若插件已 dispose 或原 `signal.aborted` 则放弃 → 构造重投消息（保留原 `content` 与 `source`，**新 `randomUUID()` id**）→ `agent.model.select({ provider, model })` → `state.redrive.set(newId, { notice, instruction, carry })` → `agent.followup(message)`（idle 状态下 `wakeDriver()` 立刻开新 driver）。
-4. 新 turn 的 step=1 `pre-step`：claim 到重投消息，按 id 命中 `state.redrive` → 删除映射 → 返回 `{ ...base, messages: [...base.messages, ...carry, notice, instruction] }`；`base.messages` 已包含本次 claimed 消息与运行时上下文快照，插件把结论与指令追加在其后。
-5. 此后 step≥2 由工具调用/继续推进，插件不再评审（`payload.step !== 1` 直接放行）。
+1. 新的合格人类输入到达 `step=1` 的 `pre-step`。`handlePreStep` 先清除本会话上一任务的动态路由记录，再调用评审模型；`publishRoute(sid, record, instruction)` 把结构化记录与模型专用指令写入 `state.reviews`，由 `ctx.systemPrompt.context({ name: ROUTE_CONTEXT_NAME, order: 130, interpolate: false })` 按会话返回。此时不向 `base.messages` 追加任何结论或指令。
+2. L0、advice、评审失败、无可用目标模型，或 L1/L2 的目标模型与当前模型相同：直接沿用 `base` 的 `enter`。loop 随后刷新上下文，在**同一步**生成含路由段落的 `runtime-context` snapshot，模型与 Client 都从该快照读取本轮结果。
+3. L1/L2 需要切换模型：`scheduleRedrive(...)` 后同步返回 `{ kind: 'reject' }`。本轮 blocked，不调用目标模型，不把 claimed 的人类消息写入 `user/message`，也不生成对话快照。
+4. `run()` 在微任务中等待 `agent.whenIdle()` 和一个 `setTimeout(0)`，检查插件未 dispose、原 `payload.signal` 未中止，且 `state.reviews.get(sid).record.id === plan.recordId`（防止过期任务切走后来任务的模型）。通过后才构造保留 `content`/`source`、使用新 `randomUUID()` id 的重投消息，执行 `agent.model.select(...)`、`state.redrive.set(newId, { createdAt, recordId })` 与 `agent.followup(message)`。原轮次被中止时只撤回该记录对应的上下文；followup 前的失败会清掉本次重投映射与上下文。
+5. 新 turn 的 `step=1` `pre-step` 命中 `state.redrive`：删除映射后直接返回 `base`，**不再评审、不清空刚发布的上下文**。loop 刷新 `systemPrompt.context`，生成同一条路由记录的 `runtime-context` snapshot（持久化到会话历史并供模型读取）；Client 以稳定 record id 将同一张卡更新到首条快照的锚点。`payload.step >= 2` 的工具续步不评审。
+6. 每个新的 fresh 人类输入先 `forgetRoute(session.id)`；若随后命中跳过规则或文本为空，provider 返回空文本，后续刷新撤回旧任务的路由卡与内部指令。配置热更新为 `enabled=false` 时，`handlePreStep` 与 provider 也会清除/撤回记录；重新启用不会复活已清掉的旧记录。重投轮与无 fresh 输入的步骤不会误清当前上下文。
 
-### 当前模型已等于目标模型时
+切换模型只在 `target != current` 时发生，同模型直接进入下一步，不 reject、不 select。
 
-直接 `enter`：在 `base.messages` 后追加 notice + instruction 两条消息（L0 只加 1 条结论）；不 reject、不重投、不调用 `model.select`。
+### 消息形态（v1.1.0）
 
-### 消息形态
-
-```js
-{
-  id: randomUUID(),
-  role: 'user',
-  content: [{ type: 'text', text }],
-  source: { kind: 'better-agents-collaboration', form: 'notice', summary: '<≤110 字单行摘要>' },
-}
-```
-
-参考：DSH 内置 `model-selection` / `action-cards` 等均以非 `user` 的 `source.kind` + `form: 'notice'` 追加 user-role 消息；`source.kind === 'runtime-context'` 会被循环特殊处理，插件未使用该 kind。
+- Host 不调用 `session.append(...)` 手写消息，不给 `decision.messages` 塞 runtime-context；只更新 `systemPrompt.context` 的状态，由运行时生成 `user/message` surfaceOp=`append`、`source.kind='runtime-context'`、`source.form='snapshot'` 的快照。模型看到的内容由系统上下文负责；它不是 `role=user, source.kind=user` 的人工输入。
+- `publishRoute` 的 section 文本以内部说明开头，随后是一行 `BA_COLLAB_ROUTE_V1 <JSON>`，再接仅模型需要执行的路由指令。记录含 `v/id/at/mode/status/level/reason/error/plan/selection/roleName/target/worker/same/switched/progressPath/showPlan`；`showPlan` 已按 `verbose` 处理，模型指令仍携带完整编排信息。
+- 无记录或 provider 返回空文本时不留下旧路由指令；同文本在相邻步骤去重，只有 snapshot 的 sections 变化才追加新事件。Client 通过稳定 record id 合并同一张卡。
 
 ## 3. 评审调用
 
@@ -54,14 +48,18 @@
 
 评审系统提示明确规定 L0/L1/L2 定义与严格 JSON 输出格式，要求 L2 给出 2~5 条具体分工。
 
-失败策略（fail-open）：任何异常/超时/无文本 → 不切换、不 reject，沿用当前模型直接进入本轮，并追加一条「评审未完成」notice（含原因与保守策略说明）。
+失败策略（fail-open）：任何异常/超时/无文本 → 不切换、不 reject，沿用当前模型直接进入本轮；发布 `status: 'failed'` 的路由记录，由结果卡显示「评审未完成」及原因与保守策略说明。
 
-## 4. 路由结论文案
+## 4. 结果卡与模型上下文（v1.1.0）
 
-- L0：`不需要多Agent协作（L0 · 直接处理）` + 理由 + `沿用当前模型 provider/model`。
-- L1：`简单任务，交由工作模型单干（L1 · 单干模式）` + 理由 + `已从 X 切换为 工作模型 Y`（或「沿用当前模型（…与当前模型一致）」）。
-- L2：`需要多Agent协作（L2 · 编排模式）` + 理由 + 实际执行模型（`已从 X 切换为 编排模型 Y；子 Agent 建议使用工作模型 Z`） + 可选「分工建议」列表（受 `verbose` 控制）+ `共享进度文件：<绝对路径>`。
-- advice：`【多Agent协作增强 · 路由评审（仅建议，未切换模型）】` + 建议等级/理由/建议模型/建议分工 + `实际仍由当前模型 X 继续执行`。
+Host 不再生成面向用户的 notice 文案，`formatL0Notice` / `formatRouteNotice` / `formatAdviceNotice` 等旧函数已移除。`publishRoute` 生成的动态上下文含内部标题、`BA_COLLAB_ROUTE_V1 <JSON>` 与模型专用指令，不直接显示给用户。Client 的 `parseReviewRecord` 校验记录，`reviewPresentation` / `ReviewResultCard` 组织只读展示：
+
+- **L0**：徽标「L0 · 无需协作」，标题「无需多 Agent：沿用当前模型」，显示当前模型；若评审理由非空则显示「评审理由：…」。
+- **L1**：徽标「L1 · 单干」，标题「不启用多 Agent：由工作模型单干」，显示执行模型与角色、切换来源/目标或「与当前模型相同，沿用当前模型」，并显示理由。
+- **L2**：徽标「L2 · 多 Agent 协作」，标题「启用多 Agent 协作」，显示编排模型与切换状态、理由、`showPlan=true` 时的「建议分工」（最多 6 项：角色、任务、依赖/说明）、子 Agent 建议工作模型与共享进度文件路径。
+- **advice**：徽标带「仅建议」，显示建议等级、建议角色模型（标记未切换/相同）、理由与可选分工，注明未切换、未注入执行指令；L0 advice 只显示无需协作建议。
+- **fail-open / 无目标模型**：danger 样式。「评审未完成：沿用当前模型」固定说明 fail-open 并附加 `r.error` 原因；无目标时说明建议等级、目标角色不可用、当前模型沿用。原始路由指令不会作为用户可见卡片正文出现。
+- **只读与安全边界**：`client.js` 的卡片只展示通过 `__test` 暴露的纯函数解析出的字段与文本，不使用 `dangerouslySetInnerHTML`，无发送、切换模型、编辑或启动子 Agent 的交互入口；仅使用主题 token/内联样式，无外部值导入。
 
 L1 执行指令要求：直接独立完成、不要调用 subagent / subagent_fork、保持精简。L2 编排指令要求：参考结论与分工建议；先读共享进度文件；使用 `subagent` 工具分派（可并行时并行、避免 `subagent_fork`）；**若支持 model/provider 参数则统一使用工作模型 provider/model**；任务描述自包含并附共享进度规则；最多并行 `maxSubagents` 个；收尾核对进度与产物索引并交付；声明该提示为插件注入，非用户原文。
 
@@ -76,8 +74,8 @@ L1 执行指令要求：直接独立完成、不要调用 subagent / subagent_fo
 
 ## 6. 设置页（client.js）
 
-- 模块级：`exports.inject = ['slots', 'configForms', 'remote', 'remote.models', 'remote.workspaceFiles', 'sidebarRightTabs']`。
-- `apply(ctx)`：`form = ctx.configForms.get('dsh-Better-Agents-Collaboration')`；face 注入 `{ hooks: { configForm: form }, pluginCtx: ctx, saveChanges }`；`ctx.effect(() => ctx.configForms.whileServed([NS], () => ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id: 'dsh-Better-Agents-Collaboration', order: 90, label: () => '多Agent协作增强', inject: face }, SettingsSection))))`。
+- 模块级：`exports.inject = ['slots', 'configForms', 'remote', 'remote.models', 'remote.workspaceFiles', 'sidebarRightTabs', 'uiConversation']`（`uiConversation` 用于 v1.1.0 的评审结果卡，见 §13.2）。
+- `apply(ctx)`：`form = ctx.configForms.get('dsh-Better-Agents-Collaboration')`；face 注入 `{ hooks: { configForm: form }, pluginCtx: ctx, saveChanges }`；`ctx.effect(() => ctx.configForms.whileServed([NS], () => ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id: 'dsh-Better-Agents-Collaboration', order: 90, label: () => '多Agent协作增强', inject: face }, SettingsSection))))`。`apply` 还注册评审结果卡与分工面板，分别在 §13.2 与 §10 说明。
 - 组件：`props.useConfigForm(v => v)` 得到快照（`status` / `value` / `writable`）；内部 `draft` 与基线 `toDraft(snapshot.value)` 做差异比较，只提交变更字段；`saveChanges(patch)` 顺序调用 `form.set(key, value)`，返回 `false` 视为字段被拒并抛错汇总（成功 `{ok:true}`；失败 `{ok:false,error,saved,field}`，错误信息会说明「已保存 N 项；字段 X 未被接受…，后续字段未提交」）。
 - 模型下拉：`remote.models.catalog()`；`resolveModelsApi()` 兼容 `ctx.remote.models` 与 `ctx['remote.models']` 两种挂载；响应兼容 `{ok,value:{groups}}` 与直接 `{groups}`；`value` 采用 `provider + ' :: ' + model` 编码；空串 = 自动识别（推荐）；当前值不在目录时保留一个「当前配置（不在目录中）」选项。目录加载失败只降级为提示，不影响保存自动识别。
 - 校验：并行上限 1~12 整数；超时 2000~120000ms；最小字数 0~500。
@@ -87,7 +85,7 @@ L1 执行指令要求：直接独立完成、不要调用 subagent / subagent_fo
 
 `rf(config, key, fallback)` 兼容 schemastery `Volatile` 的 `.get()` 读取与普通值。`resolveRoles(selection)` 用 `ctx.llm.listProviders()` + 逐个 `ctx.llm.listModels(pid)` 构造缓存 60s 的目录；`pickRoleModel` 打分：评审/编排优先 `deepseek-v4-pro`(130) > pro 类(110/80/75)，扣分 flash/mini/small/lite/haiku/nano/tiny；工作优先 flash(100/90) > mini/small/lite/haiku/air/nano(45)，扣分 pro/opus/max/reasoner/thinking。显式配置的 provider+model 两者都非空才使用；否则自动识别；识别不到时回退当前会话模型。
 
-## 8. 安装与排障记录（2026-12-15 实测）
+## 8. 安装与排障记录（2026-12-15，v1.0.0 历史实测）
 
 - `plugin_manager install_bundle(target=<仓库目录>)` 会把 profile 的 `package.json` 写成 `"dsh-Better-Agents-Collaboration": "link:<仓库绝对路径>"`，并在 profile 的 `node_modules` 建立 Junction；同时加入 `dsh.profile.bundles`。
 - **首装报错** `ERR_MODULE_NOT_FOUND: Cannot find package '@deepseek-ai/schemastery' imported from <仓库目录>\index.mjs`：Junction 的真实路径在工作区，Node 解析不会回到 profile 的 `node_modules`。解决：在仓库里执行 `pnpm install`（用 DSH 自带 pnpm + node；`@deepseek-ai/schemastery@3.20.0` 安装到仓库 `node_modules`，该目录已在 `.gitignore`），然后 `plugin_manager({action:'set_plugin', target:'include:dsh-Better-Agents-Collaboration', enabled:true})` → `application: "applied"`。
@@ -95,7 +93,7 @@ L1 执行指令要求：直接独立完成、不要调用 subagent / subagent_fo
 - 验证：`plugin_manager list_plugins` 显示条目 `enabled:true, fiberPhase:"active"`；`cordis_inspect Config.listConfigs {entry:"include:dsh-Better-Agents-Collaboration"}` 返回 `status:"schema"`，15 个字段全部带 `x-cordis.volatile` 与预期默认值。
 - 日志：插件调试输出走 `console.log('[dsh-Better-Agents-Collaboration]', ...)`（宿主 stdout）；`%USERPROFILE%\.dsh\logs` 下未发现落盘日志文件。
 
-## 9. 自测（临时脚本，交付前已删除）
+## 9. v1.0.0 历史自测（临时脚本，交付前已删除）
 
 ### Host 逻辑（`_test_boost.mjs`，假 ctx/agent/llm，24 项断言全过）
 
@@ -117,7 +115,7 @@ L1 执行指令要求：直接独立完成、不要调用 subagent / subagent_fo
 - C13 form.set 返回 false 时返回 ok:false 且报出字段名。
 - C14 只读快照显示只读提示；C15 unavailable 快照显示不可用提示。
 
-### 未完成 / 环境限制
+### v1.0.0 未完成项 / 环境限制
 
 - 真实桌面端 UI 截图：`cua.getApp('DeepSeek Harness')` 两次请求各在 120s / 60s 超时（getState/listApps 正常）；未取得窗口句柄，设置页的真实浏览器渲染与点击保存未做实机点击验证。
 - **实机触发记录（2026-12-15）**：插件激活后的下一条用户消息触发了 `agent/pre-step` 评审，对话中出现 `【多Agent协作增强 · 评审未完成】原因：评审模型未返回文本；已按保守策略沿用当前模型 … 继续执行` 的 notice，证明 Host hook、模型解析与 fail-open 路径在真实 DSH 中生效。随后按上文「预算调整记录」调整了 `maxTokens` 与超时。**其后真实会话完成了端到端复测**：一条验证请求被评审为 **L2**——`[model changed]` 提示从 `deepseek-account/deepseek-flash` 切换到 `deepseek-official/deepseek-v4-pro`，注入编排指令并初始化 `.agent-team/PROGRESS.md`，主编排随即派发 3 个子 Agent，进度文件自动出现 3 组 `subagent/start` / `subagent/end`（含状态与摘要）；随后一条「修复问题并保持版本 1.0」的请求被评审为 **L1**——从 Pro 切换为 Flash 并注入单干指令。会话级 `agent/pre-step` 重投、模型切换、编排注入、进度文件与自动日志均得到实机验证。
@@ -134,8 +132,8 @@ L1 执行指令要求：直接独立完成、不要调用 subagent / subagent_fo
 ### 10.2 本插件的注册（`client.js`）
 
 - 常量：`TAB_ID = 'dsh-Better-Agents-Collaboration'`、`TAB_KIND = 'betteragentscollaboration'`、`PROGRESS_FALLBACK = '.agent-team/PROGRESS.md'`、`PROGRESS_MAX_LINES = 400`、`PANEL_POLL_MS = 4000`。
-- `inject` 列表：`slots`、`configForms`、`remote`、`remote.models`、`remote.workspaceFiles`、`sidebarRightTabs`。
-- `apply(ctx)` 内两段 `ctx.effect`：
+- 本面板涉及的服务：`slots`、`configForms`、`remote`、`remote.models`、`remote.workspaceFiles`、`sidebarRightTabs`（模块完整 inject 列表另含 `uiConversation`，见 §6）。
+- `apply(ctx)` 内与本面板相关的两段 `ctx.effect`：
   1. `ctx.sidebarRightTabs.register({ id: TAB_ID, kind: TAB_KIND, priority: 'extension', title: () => '多Agent分工面板', guide: [{ id: 'multi-agent-board', order: 40, title: () => '多Agent分工面板', description: () => '查看评审分工表、子 Agent 实时状态与共享进度' }] })`；
   2. `ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID, inject: boardFace }, BoardTab))`。
 - `boardFace = () => ({ hooks: { configForm: form }, pluginCtx: ctx })`，其中 `form = ctx.configForms.get(SETTINGS_NS)`；面板组件通过 `props.useConfigForm(v => v)` 读取最新的 `progressFile`（热更新）。
@@ -171,7 +169,7 @@ L1 执行指令要求：直接独立完成、不要调用 subagent / subagent_fo
 - `cordis_inspect({ platform: 'client', provider: 'Slots', method: 'listSubTree', input: { root: 'sidebar.right.pane.tab' } })` 返回的 `selected.occupants` 包含 `{ registrant: 'Nv', key: 'dsh-Better-Agents-Collaboration', priority: 0, active: true }`，说明浏览器端正文槽位已注册并激活。
 - 尚未完成：真实界面中打开右侧边栏并截图确认引导卡片、面板排版、点击刷新与实时状态刷新（本会话 CUA `getApp` 超时限制仍未解除）；因此面板的真实视觉与交互手感需要用户首次打开时确认。若未看到引导卡片，请先确认插件已重载（插件管理中对条目重新启用或重启 DSH Desktop）。
 
-## 11. 验证后修复（2026-12-15，并入 v1.0.0）
+## 11. 验证后修复（2026-12-15，并入 v1.0.0 的历史记录）
 
 第二轮独立审查（需求梳理 + Host/客户端代码审查）后修复并回归：
 
@@ -186,3 +184,40 @@ L1 执行指令要求：直接独立完成、不要调用 subagent / subagent_fo
 
 - 统计卡（评审次数、L0/L1/L2 分布、最近路由记录）——需要持久化少量统计状态（建议存 profile storage 或工作区 `.agent-team/`）。
 - 真实 UI 走查后微调配色与文案；评估在面板中支持点击子 Agent 跳转其会话。
+
+## 13. v1.1.0：独立评审结果卡与动态路由上下文（2026-12-15）
+
+### 13.1 需求与 Host 设计
+
+v1.0.0 把路由结论/执行指令作为两条 `role=user, source.kind=better-agents-collaboration` 的 notice 消息放进对话。内容能看到，但会作为用户发言打断会话，且 L0/L1 没有统一的结果卡。v1.1.0 的目标是：评审后向用户展示「是否选择多 Agent、理由、执行模型、L2 建议分工」，同时把模型专用指令保留在模型上下文而不当成用户消息。
+
+- **状态**：`state.reviews` 按 `session.id` 保存 `{ modelText, record }`；`state.redrive` 仅保存 `newId -> { createdAt, recordId }`，不再携带 notice/instruction/carry。`publishRoute(sid, record, instruction)` 生成模型文本并记住记录，无 message id、无 `role`。
+- **动态上下文**：`ctx.systemPrompt.context({ name: 'better-agents-collaboration:route', order: 130, interpolate: false, text })`。record 含 `v:1, id, at, mode, status, level, reason, error, plan, selection, roleName, target, worker, same, switched, progressPath, showPlan`。其中 section 以 `BA_COLLAB_ROUTE_V1 <JSON>` 编码结构化记录，随后是内部执行指令。模型读取的是完整动态上下文；用户卡片只取校验后的字段。
+- **不追加用户消息**：`publishRoute` 后 L0/advice/failed/no-target/同模型 enter 都直接返回原 `base`，`base.messages` 不变；不同模型仍按 §2 的 reject → idle → select → followup 重投，但重投轮只返回 `base`。不手造 runtime-context 消息，也不以 `session.append` 写历史。运行时在 `pre-step` 后刷新上下文，将段落发成 `runtime-context` snapshot（`user/message` surfaceOp=`append`、`source.form='snapshot'`）。
+- **同一步展示**：enter 情况在同一步生成快照；切换模型时第一次 reject 不入历史，重投后的新 step=1 生成快照。重投按 `state.redrive` 的 id 命中，只删映射不再评审，避免重复评审与重复卡片。
+- **判定与发布顺序**：先按跳过条件过滤；L0/advice/failed/no-target/同模型 L1/L2 都在评审或解析后产生对应记录。`verbose` 只影响记录里的 `showPlan`（进而影响 Client 是否显示 L2 建议分工），不影响模型编排指令里的分工内容。
+- **撤回与隔离**：每个新的 fresh 人类输入在 `forgetRoute(session.id)` 后再决定是否跳过，因此「继续/好的」等短消息或空文本会撤回上一任务的路由卡和内部指令；`enabled=false` 时 `handlePreStep` 对所有带 `session.id` 的入口执行撤回，provider 同时 `state.reviews.clear()` 并返回空文本，重启用不复活旧记录。`enabled=false`、子 Agent、工具续步、非 fresh 输入均不调用评审。重投等待期间若原 `payload.signal.aborted` 或当前 reviews 的 record id 已变化，会取消切模型/重投并只清理对应记录。
+- **边界**：路由状态在 Host 进程内存中；已生成的评审卡与 runtime-context snapshot 随会话事件持久化。v1.0.0 遗留的旧 notice/指令仍是历史消息，不回溯转换或删除。
+
+### 13.2 Client 只读结果卡
+
+- **inject 与注册**：`client.js` 的 `exports.inject` 新增 `uiConversation`。`apply` 以 `ctx.effect` 调用 `ctx.uiConversation.events.register(reviewConversationDefinition)`，并用 `ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({ name: 'conversation.chat.node', key: REVIEW_KIND }, ReviewResultCard))` 注册渲染器。已有设置页、侧边栏注册保留；卸载时 dispose。
+- **快照识别**：`reviewSnapshotFromEvent(event)` 只接受 `type==='user/message'`、`surfaceOp==='append'`、`source.kind==='runtime-context'`、`source.form==='snapshot'` 且 `sections` 为数组的事件。它寻找名称为 `better-agents-collaboration:route` 的 section，`parseReviewRecord` 校验版本 1、id、status 与必要 level 等。其余非空 section 一并保留为 `residual`（名称截 160 字符、正文截 30000 字符），避免独占渲染导致同一快照的其他运行时上下文消失。
+- **解析容错**：非法 JSON/版本/必填字段、缺记录的 section 被忽略（不注册卡片）；展示用字符串有上限截断。`plan` 先跳过 null/非对象等损坏项再取至多 6 项，坏项不会挤掉后续有效分工；`showPlan` 控制是否显示分工。
+- **会话事件与稳定 id**：`reviewConversationDefinition = { kind: REVIEW_KIND, target: 'chat', match, start, update, buildViewNode }`。`match` 为含有效记录的 snapshot 返回 `{ id: REVIEW_ID_PREFIX + record.id, role: 'start', exclusive: true }`；同 record id 的后续快照经 `update` 刷新记录、残余上下文与序号，沿用首条锚点；`buildViewNode` 产出 `kind: REVIEW_KIND, visibility: 'visible'` 的 chat 节点。`exclusive` 让该记录不再由通用 `context` 行重复显示原始内部指令；非本插件的普通 chat 事件不受影响。
+- **视觉与内容**：`ReviewResultCard` 为只读、纯展示的内联样式卡片（见 `client.js` 约 L766–878），使用 `--dsw-alias-*` 主题 token 并带 fallback。显示徽标、标题、实际/建议模型、切换状态、评审理由；L2 按 `showPlan` 展示建议分工（角色/任务/依赖说明），并显示建议工作模型与共享进度文件路径。失败卡标「评审未完成」并固定说明 fail-open 与原因；advice 显示仅建议且未切换；无目标模型有单独 danger 状态。普通/失败卡的正文都不含原始执行指令；残余上下文若有则由 `<details>` 折叠呈现。
+- **只读边界**：卡片没有发送消息、改模型、编辑或派发子 Agent 的按钮/回调，不使用 `dangerouslySetInnerHTML`，不依赖外部 client 包（仅 `react`）；结果来自事件解析的纯文本字段。
+
+### 13.3 自动回归与实机核验（2026-12-15）
+
+- **测试命令**：在仓库运行 `npm test`（等价于 `node --test test/host.test.mjs test/client.test.mjs`），结果 **18 tests / 18 pass / 0 fail / 0 cancelled**；`node --check index.mjs client.js test/host.test.mjs test/client.test.mjs` 全部通过（exit 0）。测试源码随仓库交付，使用假 ctx/agent/llm 与极简 React/slot 仿真，不访问真实会话或网络。
+- **Host（11 项）**：注册动态运行时上下文（不依赖 required、不手造消息）；L0 保持原消息数组且重复 id 不重评；被跳过的 fresh 消息撤回旧任务上下文、下一条合格消息重建；L1 reject→idle→select→followup 且重投不重复评审、不清空新上下文；L2 初始化进度文件、携带 worker/可展示分工并向模型发布编排指令；`verbose=false` 仅隐藏卡上分工，模型指令与记录仍完整；advice 不切换、不建进度文件、不注入执行指令；评审无文本/非法输出 fail-open 并写错误原因；过期路由不切模型、原 signal 中止会撤上下文并取消重投；子 Agent/后续 step/非人工上下文/停用入口隔离；停用撤回已发布的路由与指令、重启用不复活。
+- **Client（7 项）**：解析及截断展示字段、拒绝损坏或不完整记录；只匹配 append 的 runtime-context snapshot 并收集残余 sections；exclusive 会话定义按 stable id 复用首条锚点；L0/L1/L2、仅建议、失败与目标不可用的展示模型；结果卡内容/折叠残余上下文/无交互写入口；`showPlan=false` 隐藏分工、失败卡带 fallback 原因且不泄漏原始路由指令；`apply` 注册 uiConversation 事件定义与 chat node 渲染器并在 dispose 时清理。
+- **真实宿主重载**：最终版本先在安装的 DSH 会话里调用 `plugin_manager set_plugin enabled:true`，得到 `application: applied, changed:false`（条目已启用，属于 no-op，不能据此声称代码已重载）；随后执行 `enabled:false` → `enabled:true`，两次均返回 `application: applied, changed:true` 强制重载。遍历 `list_plugins` 得到该条 `enabled: true, fiberPhase: active`。本轮没有改 profile 配置或用脚本伪造历史事件。
+- **未完成的验证**：真实桌面窗口的视觉/交互走查未完成。CUA `getCapabilities`（Windows，sessionLocked=false）与 `getState/listApps` 可用，但 `getApp` 两次等待超时（120s/60s）未取得窗口句柄，未取得截图或进行点击检查；调用返回的 401 也未通过寻找 token 等方式绕过。没有把客户端离线仿真或 Host 热重载写成真实 UI 走查。重启/重载前的既有会话仍保留旧版本已写入的历史 notice；新数据需等新任务入口触发评审并生成新快照后才会出现新卡。
+
+### 13.4 版本与文件
+
+- `package.json` 升级为 `1.1.0`，新增 `scripts.test`，发布文件包含 `test/`；`pnpm-lock.yaml` 不需要因 scripts 变更重写。
+- 代码改动位于 `index.mjs`、`client.js`；回归测试位于 `test/host.test.mjs`、`test/client.test.mjs`；改进说明与版本记录位于 `README.md`、`CHANGELOG.md`、`docs/DETAIL.md` 及 `locale/zh.json`、`locale/en.json`。
+- v1.0.0 历史内容（§8–§11 中的旧 notice、24/15/12 项临时断言与配置记录）保留作归档，不是 v1.1.0 的验证结果。

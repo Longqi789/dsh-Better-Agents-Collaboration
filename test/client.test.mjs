@@ -1,0 +1,356 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import vm from 'node:vm'
+import { fileURLToPath } from 'node:url'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const NS = 'dsh-Better-Agents-Collaboration'
+const ROUTE_NAME = 'better-agents-collaboration:route'
+const PREFIX = 'BA_COLLAB_ROUTE_V1 '
+const REVIEW_KIND = 'better-agents-collaboration-review'
+
+function loadClient() {
+  const code = fs.readFileSync(path.join(ROOT, 'client.js'), 'utf8')
+  let moduleDef
+  const window = { __ModuleLoader__: { load(def) { moduleDef = def } } }
+  vm.runInNewContext(code, { window, console, setTimeout, clearTimeout, setInterval, clearInterval })
+  assert.ok(moduleDef, 'client module did not register')
+  assert.equal(moduleDef.id, NS)
+  const React = {
+    createElement(type, props, ...children) {
+      return { type, props: props || {}, children: children.flat(Infinity) }
+    },
+  }
+  const exports = moduleDef.factory(id => {
+    if (id === 'react') return React
+    throw new Error('unexpected client dependency: ' + id)
+  })
+  return { exports, api: exports.__test, React }
+}
+
+const client = loadClient()
+const api = client.api
+const plain = value => JSON.parse(JSON.stringify(value))
+assert.ok(api, 'client should expose its __test hooks')
+
+function record(extra = {}) {
+  return {
+    v: 1,
+    id: 'review-1',
+    at: 0,
+    mode: 'auto',
+    status: 'ok',
+    level: 'L1',
+    reason: '一个模型就能完成',
+    error: '',
+    plan: [],
+    selection: 'main/model',
+    roleName: '工作模型',
+    target: 'workp/worker-model',
+    worker: null,
+    same: false,
+    switched: true,
+    progressPath: null,
+    showPlan: false,
+    ...extra,
+  }
+}
+
+function eventFor(rec, opts = {}) {
+  const routeText = opts.routeText !== undefined ? opts.routeText : '[插件内部上下文]\n' + PREFIX + JSON.stringify(rec)
+  const sections = [
+    { name: 'working-directory:current', text: '工作目录：D:\\work\\demo' },
+    { name: ROUTE_NAME, text: routeText },
+    { name: 'sandbox:policy', text: 'sandbox=workspace-write' },
+    ...(opts.sections || []),
+  ]
+  return {
+    type: 'user/message',
+    seq: opts.seq === undefined ? 42 : opts.seq,
+    time: opts.time === undefined ? 1000 : opts.time,
+    surfaceOp: opts.surfaceOp === undefined ? 'append' : opts.surfaceOp,
+    data: {
+      id: 'ctx-' + (opts.seq || 42),
+      role: 'user',
+      source: { kind: 'runtime-context', form: opts.form === undefined ? 'snapshot' : opts.form, sections: opts.sectionsRaw || sections },
+      content: [{ type: 'text', text: '<system-reminder>内部上下文</system-reminder>' }],
+    },
+  }
+}
+
+function textOf(node) {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  if (typeof node === 'object' && Array.isArray(node.children)) return textOf(node.children)
+  return ''
+}
+
+function walk(node, visit) {
+  if (!node || typeof node !== 'object') return
+  if (Array.isArray(node)) { for (const item of node) walk(item, visit); return }
+  visit(node)
+  if (node.children) walk(node.children, visit)
+}
+
+function cardFor(rec, stateExtra = {}) {
+  const definition = api.reviewConversationDefinition
+  const snap = api.reviewSnapshotFromEvent(eventFor(rec))
+  assert.ok(snap)
+  const state = definition.start({}, { event: eventFor(rec) })
+  const node = definition.buildViewNode({ key: 'node-key', id: 'node-id', state: { ...state, ...stateExtra } })
+  return client.exports.__test.ReviewResultCard({ node })
+}
+
+test('解析有效评审记录、截断展示字段，并拒绝损坏或不完整的记录', () => {
+  const rec = record({
+    mode: 'advice', status: 'ok', level: 'L2', at: 1700000000000,
+    reason: '需要分工', roleName: '编排模型', target: 'orgp/pro', worker: 'workp/flash',
+    same: false, switched: false, progressPath: 'D:\\work\\PROGRESS.md', showPlan: true,
+    plan: [{ role: '架构师', task: '设计模块', needs: '读代码' }, { role: '测试者', task: '验收', needs: '' }],
+  })
+  const parsed = api.parseReviewRecord('前置说明\n' + PREFIX + JSON.stringify(rec) + '\n后置说明')
+  assert.deepEqual(plain(parsed), rec)
+  assert.equal(api.parseReviewRecord('[没有记录]'), null)
+  assert.equal(api.parseReviewRecord(null), null)
+  assert.equal(api.parseReviewRecord(PREFIX + '{bad json'), null)
+  assert.equal(api.parseReviewRecord(PREFIX + JSON.stringify({ ...rec, v: 2 })), null)
+  assert.equal(api.parseReviewRecord(PREFIX + JSON.stringify({ ...rec, status: 'unknown' })), null)
+  assert.equal(api.parseReviewRecord(PREFIX + JSON.stringify({ ...rec, level: 'L9' })), null)
+  assert.equal(api.parseReviewRecord(PREFIX + JSON.stringify({ ...rec, id: '' })), null)
+  assert.equal(api.parseReviewRecord(PREFIX + JSON.stringify({ ...rec, id: 'x'.repeat(161) })), null)
+  assert.equal(api.parseReviewRecord(PREFIX + JSON.stringify({ ...rec, status: 'failed', level: 'bad' })).level, null,
+    '失败记录没有等级也应展示失败状态')
+  assert.equal(api.parseReviewRecord(PREFIX + '[]'), null)
+
+  const long = record({
+    id: 'id-ok', reason: '理'.repeat(500), error: '错'.repeat(900), selection: '模'.repeat(500),
+    target: '目'.repeat(500), worker: '工'.repeat(500), progressPath: 'p'.repeat(1500),
+    plan: [
+      { role: '角'.repeat(100), task: '任'.repeat(500), needs: '需'.repeat(300) },
+      null, 'not-an-object', ['not-an-object'],
+      ...Array.from({ length: 8 }, (_, i) => ({ role: 'r' + i, task: 't' + i })),
+    ],
+  })
+  const clipped = api.parseReviewRecord(PREFIX + JSON.stringify(long))
+  assert.equal(clipped.reason.length, 320)
+  assert.equal(clipped.error.length, 600)
+  assert.equal(clipped.selection.length, 220)
+  assert.equal(clipped.target.length, 220)
+  assert.equal(clipped.worker.length, 220)
+  assert.equal(clipped.progressPath.length, 1000)
+  assert.equal(clipped.plan.length, 6)
+  assert.equal(clipped.plan[0].role.length, 80)
+  assert.equal(clipped.plan[0].task.length, 300)
+  assert.equal(clipped.plan[0].needs.length, 200)
+  assert.equal(clipped.plan[1].role, 'r0', '损坏项应被跳过，后续有效分工保留')
+  assert.equal(clipped.plan[5].role, 'r4')
+  assert.equal(clipped.at, 0, '无效时间回退为 0')
+})
+
+test('仅匹配 append 的 runtime-context snapshot，并把其他 sections 作为残余上下文保留', () => {
+  const rec = record()
+  const event = eventFor(rec, { seq: 77, time: 4321 })
+  const snap = api.reviewSnapshotFromEvent(event)
+  assert.equal(snap.record.id, rec.id)
+  assert.equal(snap.seq, 77)
+  assert.equal(snap.time, 4321)
+  assert.deepEqual(Array.from(snap.residual, s => s.name), ['working-directory:current', 'sandbox:policy'])
+  assert.equal(JSON.stringify(snap).includes('BA_COLLAB_ROUTE_V1'), false, '路由内部指令不能进入卡片文本')
+  assert.equal(api.reviewSnapshotFromEvent({ ...event, surfaceOp: 'replace' }), null)
+  assert.equal(api.reviewSnapshotFromEvent({ ...event, type: 'assistant/message' }), null)
+  assert.equal(api.reviewSnapshotFromEvent({ ...event, data: { ...event.data, source: { ...event.data.source, kind: 'user' } } }), null)
+  assert.equal(api.reviewSnapshotFromEvent({ ...event, data: { ...event.data, source: { ...event.data.source, form: 'other' } } }), null)
+  assert.equal(api.reviewSnapshotFromEvent({ ...event, data: { ...event.data, source: { ...event.data.source, sections: 'bad' } } }), null)
+  assert.equal(api.reviewSnapshotFromEvent(eventFor(rec, { routeText: 'missing record' })), null)
+  assert.equal(api.reviewSnapshotFromEvent(eventFor(rec, { sectionsRaw: [{ name: 'other', text: 'x' }] })), null)
+
+  const withMeta = eventFor(rec, {
+    sections: [{ name: 'empty:context', text: '' }, { name: 'x'.repeat(200), text: 'x'.repeat(30010) }, null, { bad: true }],
+  })
+  const snapMeta = api.reviewSnapshotFromEvent(withMeta)
+  assert.equal(snapMeta.residual.length, 3, '默认两个上下文和有效长文本保留；空正文与损坏项跳过')
+  assert.equal(snapMeta.residual[2].name.length, 160)
+  assert.equal(snapMeta.residual[2].text.length, 30000)
+})
+
+test('会话定义以 exclusive 方式接管快照，同 id 更新复用首条锚点与位置', () => {
+  const def = api.reviewConversationDefinition
+  assert.equal(def.kind, REVIEW_KIND)
+  assert.equal(def.target, 'chat')
+  const rec = record({ id: 'review-abc' })
+  const firstEvent = eventFor(rec, { seq: 42, time: 1000 })
+  const match = def.match(firstEvent)
+  assert.deepEqual(plain(match), { id: 'ba-review-review-abc', role: 'start', exclusive: true })
+  assert.equal(def.match(eventFor(rec, { surfaceOp: 'replace' })), null)
+
+  const context = { key: 'ctx-key', id: match.id, start: { event: firstEvent, location: { kind: 'step', step: { step: 1 } } }, matches: [{ event: firstEvent }] }
+  const state = def.start(context, { event: firstEvent })
+  assert.equal(state.record.id, rec.id)
+  assert.equal(state.anchorSeq, 42)
+  assert.equal(state.seq, 42)
+  assert.equal(state.residual.length, 2)
+  context.state = state
+  let node = def.buildViewNode(context)
+  assert.equal(node.key, 'ctx-key')
+  assert.equal(node.kind, REVIEW_KIND)
+  assert.equal(node.id, match.id)
+  assert.equal(node.target, 'chat')
+  assert.equal(node.anchorSeq, 42)
+  assert.equal(node.visibility, 'visible')
+  assert.deepEqual(node.location, context.start.location)
+  assert.equal(node.data.record.id, rec.id)
+  assert.equal(node.data.residual.length, 2)
+  assert.equal(node.data.snapshotSeq, 42)
+
+  const nextEvent = eventFor(record({ ...rec, reason: '上下文变化后仍显示同一张卡' }), { seq: 55, time: 2000 })
+  const nextMatch = def.match(nextEvent)
+  assert.equal(nextMatch.id, match.id, '同一评审 id 才能在 UI 中更新原卡片')
+  assert.equal(nextMatch.role, 'start')
+  const updated = def.update({ state }, { event: nextEvent })
+  assert.notEqual(updated, state)
+  assert.equal(updated.anchorSeq, 42)
+  assert.equal(updated.seq, 55)
+  assert.equal(updated.time, 2000)
+  assert.equal(updated.record.reason, '上下文变化后仍显示同一张卡')
+  assert.equal(state.record.reason, '一个模型就能完成', 'update 不修改旧 state')
+  const otherEvent = eventFor(record({ id: 'review-other' }), { seq: 60 })
+  assert.equal(def.update({ state: updated }, { event: otherEvent }), updated, '不同记录不得覆盖当前卡片')
+
+  const noStartLocation = { ...context, start: undefined, matches: [{ event: firstEvent, location: { kind: 'message', seq: 42 } }], state: updated }
+  node = def.buildViewNode(noStartLocation)
+  assert.deepEqual(node.location, { kind: 'message', seq: 42 })
+  const unresolved = { ...context, start: undefined, matches: [], state: updated }
+  assert.deepEqual(plain(def.buildViewNode(unresolved).location), { kind: 'unresolved' })
+  assert.equal(def.buildViewNode({ state: undefined }), null)
+})
+
+test('展示模型准确区分 L0/L1/L2、仅建议、失败和目标不可用', () => {
+  const cases = [
+    [record({ status: 'failed', error: '评审模型超时', level: null, target: null }), ['评审未完成', '沿用当前模型', 'main/model', '原因：评审模型超时']],
+    [record({ level: 'L0', target: null }), ['L0 · 无需协作', '无需多 Agent', 'main/model']],
+    [record({ mode: 'advice', level: 'L0', target: null }), ['仅建议', '无需多 Agent（仅建议）', '不切换模型']],
+    [record({ mode: 'advice', level: 'L1' }), ['L1 · 仅建议', '仅建议：由工作模型单干', '建议工作模型：workp/worker-model', '未切换']],
+    [record({ mode: 'advice', level: 'L2', target: 'orgp/pro', worker: 'workp/flash', roleName: '编排模型' }), ['L2 · 仅建议', '仅建议：启用多 Agent 协作', 'orgp/pro', '未切换']],
+    [record({ mode: 'advice', level: 'L2', target: null, roleName: '编排模型' }), ['未找到可用的建议编排模型', '保持当前模型']],
+    [record({ status: 'no-target', level: 'L1', target: null }), ['L1 · 目标不可用', '但目标模型不可用', '沿用', 'fail-open']],
+    [record({ status: 'no-target', level: 'L2', target: null }), ['L2 · 目标不可用', '建议启用多 Agent，但目标模型不可用']],
+    [record({ level: 'L1', switched: true }), ['L1 · 单干', '不启用多 Agent：由工作模型单干', '已从当前模型 main/model 切换']],
+    [record({ level: 'L1', switched: false, same: true }), ['与当前模型相同，沿用当前模型']],
+    [record({ level: 'L2', target: 'orgp/pro', switched: true }), ['L2 · 多 Agent 协作', '启用多 Agent 协作', 'orgp/pro（编排模型）', '已从当前模型 main/model 切换']],
+    [record({ level: 'L2', target: 'orgp/pro', switched: false, same: true }), ['与当前模型相同，沿用当前模型']],
+    [record({ level: 'L2', mode: 'auto', status: 'ok', roleName: '编排模型' }), ['L2 · 多 Agent 协作']],
+    [record({ status: 'ok', level: null }), ['未识别', '评审记录不完整']],
+  ]
+  for (const [rec, expected] of cases) {
+    const view = api.reviewPresentation(rec)
+    const all = [view.badge, view.title, ...(view.lines || []), view.note].join('\n')
+    for (const piece of expected) assert.ok(all.includes(piece), 'missing ' + piece + ' in ' + all)
+  }
+  const advice = api.reviewPresentation(record({ mode: 'advice', level: 'L2' }))
+  assert.equal(advice.tone, 'brand')
+  const failed = api.reviewPresentation(record({ status: 'failed', error: 'x' }))
+  assert.equal(failed.tone, 'danger')
+})
+
+test('结果卡显示结论、执行模型、理由与 L2 分工；其他 runtime context 折叠保留且无交互写入口', () => {
+  const rec = record({
+    id: 'card-1', at: 1700000000000, level: 'L2', reason: '分开设计与验收更稳妥',
+    target: 'orgp/pro', worker: 'workp/flash', switched: true,
+    plan: [{ role: '架构师', task: '梳理接口与边界', needs: '先读源码' }, { role: '验收者', task: '执行回归测试', needs: '' }],
+    progressPath: 'D:\\work\\demo\\.agent-team\\PROGRESS.md', showPlan: true,
+  })
+  const card = cardFor(rec)
+  const text = textOf(card)
+  for (const piece of [
+    '协作路由评审', 'L2 · 多 Agent 协作', '启用多 Agent 协作',
+    '执行模型：orgp/pro（编排模型）', '已从当前模型 main/model 切换',
+    '评审理由：分开设计与验收更稳妥', '建议分工', '架构师', '梳理接口与边界',
+    '依赖 / 说明：先读源码', '验收者', '执行回归测试',
+    '子 Agent 建议工作模型：workp/flash', '共享进度文件：',
+    'D:\\work\\demo\\.agent-team\\PROGRESS.md',
+    '展开同一上下文快照中的其他 2 项', 'working-directory:current', '工作目录：D:\\work\\demo', 'sandbox:policy', 'sandbox=workspace-write',
+  ]) assert.ok(text.includes(piece), 'missing ' + piece)
+  assert.equal(text.includes('BA_COLLAB_ROUTE_V1'), false, '内部指令不得显示在卡片里')
+  assert.equal(text.includes('插件内部上下文'), false)
+
+  const nodes = []
+  walk(card, n => nodes.push(n))
+  assert.equal(nodes.some(n => n.type === 'button'), false)
+  assert.equal(nodes.some(n => n.props && (n.props.onClick || n.props.onChange || n.props.onSubmit)), false)
+  const details = nodes.filter(n => n.type === 'details')
+  assert.equal(details.length, 1)
+  assert.equal(Object.prototype.hasOwnProperty.call(details[0].props || {}, 'open'), false, '其他上下文默认折叠，仍可展开')
+  assert.match(textOf(details[0]), /sandbox:policy/)
+})
+
+test('showPlan=false 时不展示分工，失败时显示错误但仍不泄漏原始路由指令', () => {
+  const rec = record({ level: 'L2', roleName: '编排模型', target: 'orgp/pro', showPlan: false, plan: [{ role: '不应显示的角色', task: '不应显示的任务', needs: '' }], worker: 'workp/flash', progressPath: null, switched: true })
+  const text = textOf(cardFor(rec))
+  assert.equal(text.includes('建议分工'), false)
+  assert.equal(text.includes('不应显示的角色'), false)
+  assert.equal(text.includes('不应显示的任务'), false)
+  assert.ok(text.includes('子 Agent 建议工作模型：workp/flash'))
+  assert.ok(text.includes('与当前模型相同') === false)
+
+  const failed = record({ status: 'failed', level: null, target: null, error: '评审模型返回空文本', mode: 'auto', plan: [] })
+  const failText = textOf(cardFor(failed))
+  for (const piece of ['评审未完成：沿用当前模型', '评审未完成', 'main/model', '原因：评审模型返回空文本', 'fail-open']) {
+    assert.ok(failText.includes(piece), 'missing ' + piece)
+  }
+  assert.equal(failText.includes('BA_COLLAB_ROUTE_V1'), false)
+
+  const noResidual = client.exports.__test.ReviewResultCard({
+    node: { data: { record: record({ level: 'L0', target: null }), residual: [] } },
+  })
+  const noResNodes = []
+  walk(noResidual, n => noResNodes.push(n))
+  assert.equal(noResNodes.some(n => n.type === 'details'), false)
+  assert.equal(client.exports.__test.ReviewResultCard({ node: { data: null } }), null)
+  assert.equal(client.exports.__test.ReviewResultCard(null), null)
+})
+
+test('客户端 apply 注册 uiConversation 事件定义和 chat node 渲染器，并保留清理句柄', () => {
+  const def = api.reviewConversationDefinition
+  const events = []
+  const slotRegistrations = []
+  const disposers = []
+  const ctx = {
+    effect(fn) {
+      const disposer = fn()
+      if (typeof disposer === 'function') disposers.push(disposer)
+      return disposer
+    },
+    configForms: {
+      get(namespace) { assert.equal(namespace, NS); return {} },
+      whileServed(namespaces, fn) { assert.deepEqual(Array.from(namespaces), [NS]); return fn() },
+    },
+    uiConversation: {
+      events: {
+        register(definition) { events.push(definition); return () => {} },
+      },
+    },
+    slots: {
+      inject(name, fn) { return fn() },
+      register(descriptor, component) {
+        slotRegistrations.push({ descriptor, component })
+        return () => {}
+      },
+    },
+    sidebarRightTabs: {
+      register(descriptor) { assert.equal(descriptor.id, NS); return () => {} },
+    },
+  }
+  client.exports.apply(ctx)
+  assert.equal(client.exports.inject.includes('uiConversation'), true)
+  assert.equal(events.length, 1)
+  assert.equal(events[0], def)
+  const chatNode = slotRegistrations.find(s => s.descriptor.name === 'conversation.chat.node')
+  assert.ok(chatNode, 'chat node renderer must be registered')
+  assert.equal(chatNode.descriptor.key, REVIEW_KIND)
+  assert.equal(chatNode.component, client.exports.__test.ReviewResultCard)
+  assert.ok(disposers.length >= 4)
+  for (const dispose of disposers) assert.doesNotThrow(() => dispose())
+})

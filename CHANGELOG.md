@@ -2,6 +2,22 @@
 
 本文件记录 dsh-Better-Agents-Collaboration 的版本变更（Markdown 链接在 GitHub 上自动渲染）。
 
+## [1.1.0] - 2026-12-15
+
+### 改进
+
+- **评审结论改为独立只读结果卡**：不再向会话追加 `role=user` 的路由结论与执行指令。宿主通过动态 `systemPrompt.context` 发布按会话隔离的路由上下文，浏览器侧用 `uiConversation` 事件定义与 `conversation.chat.node` 渲染只读卡片，展示是否选择多 Agent、理由、实际/建议执行模型；L2 另展示建议分工、子 Agent 建议工作模型与共享进度文件路径。
+- **模型指令与用户展示分离**：结构性评审记录与模型专用指令随 `runtime-context` snapshot 交给模型；卡片只展示校验后的字段，不直接呈现内部指令，也不提供发送消息、切换模型或派发子 Agent 的交互入口。
+- **全结果状态可视化**：L0、L1、L2、advice、评审失败与目标模型不可用均有明确的徽标、标题与说明；`verbose` 只控制卡片是否展示 L2 分工建议，不影响给模型的编排指令。
+- **展示生命周期与容错**：新的合格任务先撤回上一任务的路由上下文；跳过消息与停用也会撤回，重新启用不复活旧记录；过期或已中止的路由不会切换模型/重投；保留同一快照中的其他运行时上下文并折叠显示。
+- **文档与测试交付**：README、技术细节、中英文详情与版本号更新至 1.1.0；新增 `npm test` 脚本与 `test/host.test.mjs`、`test/client.test.mjs`，发布文件包含 `test/`。
+
+### 验证
+
+- 离线回归：`node --test test/host.test.mjs test/client.test.mjs` **18 项全部通过**（Host 11、Client 7；0 fail、0 cancelled）；`node --check` 检查实现及测试文件全部通过。
+- 真实 DSH 宿主：先 `plugin_manager set_plugin enabled:false` 再 `enabled:true` 强制执行最终热重载，两步均返回 `application: applied`、`changed: true`；随后插件条目复核为 `enabled: true`、`fiberPhase: active`。仅在已启用状态下重复 `enabled:true` 会返回 `changed: false`，不能据此认为代码已刷新。
+- 限制：CUA `getApp` 请求超时未能取得桌面窗口句柄，新结果卡的真实桌面端视觉、深浅色与点击走查未完成；详见 `docs/DETAIL.md` §13.3。v1.0.0 的实机报告属于历史记录。
+
 ## [1.0.0] - 2026-12-15
 
 首个公开版本，适配 DeepSeek Harness Desktop 0.3.0-rc.2。

@@ -1,0 +1,540 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const host = await import(pathToFileURL(path.join(ROOT, 'index.mjs')).href + '?suite=' + Date.now())
+const PREFIX = 'BA_COLLAB_ROUTE_V1 '
+
+function deferred() {
+  let resolve
+  const promise = new Promise(r => { resolve = r })
+  return { promise, resolve }
+}
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
+
+async function waitFor(predicate, label = 'condition') {
+  const started = Date.now()
+  while (Date.now() - started < 1500) {
+    if (predicate()) return
+    await sleep(2)
+  }
+  assert.fail('timed out waiting for ' + label)
+}
+
+function routeRecord(text) {
+  const line = String(text || '').split(/\r?\n/).find(s => s.startsWith(PREFIX))
+  return line ? JSON.parse(line.slice(PREFIX.length)) : null
+}
+
+function makeHarness(options = {}) {
+  const config = {
+    enabled: true,
+    mode: 'auto',
+    reviewProvider: 'reviewp',
+    reviewModel: 'review-model',
+    orchestratorProvider: 'orgp',
+    orchestratorModel: 'orchestrator-model',
+    workerProvider: 'workp',
+    workerModel: 'worker-model',
+    verbose: true,
+    autoLog: false,
+    maxSubagents: 4,
+    reviewTimeoutMs: 45000,
+    minReviewChars: 4,
+    progressFile: '.agent-team/PROGRESS.md',
+    skipPatterns: '^(继续|好的)$',
+    ...(options.config || {}),
+  }
+  const scripts = [...(options.scripts || [{ text: JSON.stringify({ level: 'L0', reason: '直接回答即可', plan: [] }) }])]
+  const calls = []
+  const followups = []
+  const selections = []
+  const handlers = new Map()
+  const contexts = []
+  const disposers = []
+  const agents = new Map()
+  let messageNumber = 0
+
+  const ctx = {
+    effect(fn) {
+      const disposer = fn()
+      if (typeof disposer === 'function') disposers.push(disposer)
+      return disposer
+    },
+    on(event, fn) {
+      const list = handlers.get(event) || []
+      list.push(fn)
+      handlers.set(event, list)
+      return () => {}
+    },
+    systemPrompt: {
+      context(def) { contexts.push(def); return () => {} },
+    },
+    llm: {
+      async listProviders() { return options.providers || [] },
+      async listModels(provider) { return (options.models && options.models[provider]) || [] },
+      stream(request) {
+        calls.push(request)
+        const script = scripts.shift()
+        if (!script) throw new Error('unexpected extra reviewer call')
+        return (async function* () {
+          if (script.throw) throw new Error(script.throw)
+          if (script.text !== undefined) yield { type: 'text-delta', text: script.text }
+          const finish = script.finish || { kind: 'stop' }
+          yield { type: 'finish', reason: finish }
+        })()
+      },
+    },
+    agents: {
+      get(id) { return agents.get(id) },
+    },
+  }
+
+  function makeAgent(id = 's1', opts = {}) {
+    let current = {
+      provider: opts.provider || options.mainProvider || 'main',
+      model: opts.model || options.mainModel || 'model',
+    }
+    const agent = {
+      session: {
+        id,
+        header: { cwd: opts.cwd === undefined ? options.cwd : opts.cwd, origin: opts.origin || 'root' },
+      },
+      model: {
+        current() { return current },
+        select(selection) {
+          if (opts.selectThrows) throw new Error(opts.selectThrows)
+          current = { provider: selection.provider, model: selection.model }
+          selections.push({ sessionId: id, ...current })
+        },
+      },
+      whenIdle: opts.whenIdle || (() => Promise.resolve()),
+      followup(message) { followups.push({ sessionId: id, message }) },
+    }
+    agents.set(id, agent)
+    return agent
+  }
+
+  function payload(agent, text, opts = {}) {
+    const messages = opts.messages || [{
+      id: opts.id || ('human-' + (++messageNumber)),
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: text === undefined ? '' : text }],
+    }]
+    return {
+      agent,
+      step: opts.step === undefined ? 1 : opts.step,
+      modelSelection: agent.model.current(),
+      signal: opts.signal || new AbortController().signal,
+      messages,
+    }
+  }
+
+  async function run(p, base) {
+    const nextBase = base || { kind: 'enter', messages: p.messages }
+    const fns = handlers.get('agent/pre-step') || []
+    assert.equal(fns.length, 1, 'expected exactly one pre-step handler')
+    return await fns[0](p, async () => nextBase)
+  }
+
+  const routeText = (sid = 's1') => contexts[0] ? contexts[0].text({ session: { id: sid } }) : ''
+  host.apply(ctx, config)
+  return {
+    ctx, config, calls, followups, selections, handlers, contexts, agents,
+    makeAgent, payload, run, routeText,
+    record: (sid = 's1') => routeRecord(routeText(sid)),
+    dispose() { while (disposers.length) disposers.pop()() },
+  }
+}
+
+const l1 = { text: JSON.stringify({ level: 'L1', reason: '一个轻量模型单干更合适', plan: [] }) }
+const l0 = { text: JSON.stringify({ level: 'L0', reason: '这是一个直接回答的问题', plan: [] }) }
+const l2Plan = [
+  { role: '架构师', task: '梳理模块边界与实施顺序', needs: '先读源码' },
+  { role: '验收者', task: '复核实现并运行回归测试' },
+]
+const l2 = { text: JSON.stringify({ level: 'L2', reason: '分开设计与验收更稳妥', plan: l2Plan }) }
+
+test('注册动态运行时上下文，不依赖 required 或手造消息', async (t) => {
+  const h = makeHarness()
+  t.after(() => h.dispose())
+  assert.equal(h.contexts.length, 1)
+  const def = h.contexts[0]
+  assert.equal(def.name, 'better-agents-collaboration:route')
+  assert.equal(def.order, 130)
+  assert.equal(def.interpolate, false)
+  assert.equal(def.required, undefined)
+  assert.equal(h.routeText(), '')
+  assert.equal(h.handlers.get('agent/pre-step').length, 1)
+  assert.equal(h.handlers.get('subagent/start').length, 1)
+  assert.equal(h.handlers.get('subagent/end').length, 1)
+})
+
+test('L0 只用 runtime context 发布评审记录，原消息数组不变，重复消息不重评', async (t) => {
+  const h = makeHarness({ scripts: [l0] })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent()
+  const p = h.payload(agent, '解释一下事件循环，不要修改任何文件')
+  const base = { kind: 'enter', messages: p.messages }
+  const original = JSON.stringify(base)
+  const result = await h.run(p, base)
+  assert.equal(result, base)
+  assert.equal(JSON.stringify(base), original)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.calls[0].provider, 'reviewp')
+  assert.equal(h.calls[0].model, 'review-model')
+  assert.equal(h.calls[0].maxTokens, 4096)
+  assert.equal(h.calls[0].sessionId, 's1')
+  assert.match(JSON.stringify(h.calls[0].messages), /解释一下事件循环/)
+  const rec = h.record()
+  assert.equal(rec.v, 1)
+  assert.equal(rec.id, h.record().id)
+  assert.ok(rec.id.length > 8)
+  assert.equal(rec.mode, 'auto')
+  assert.equal(rec.status, 'ok')
+  assert.equal(rec.level, 'L0')
+  assert.equal(rec.reason, '这是一个直接回答的问题')
+  assert.equal(rec.selection, 'main/model')
+  assert.equal(rec.target, null)
+  assert.equal(rec.switched, false)
+  assert.deepEqual(rec.plan, [])
+  const text = h.routeText()
+  assert.match(text, /不是用户原文/)
+  assert.match(text, /不需要多 Agent 协作/)
+  assert.doesNotMatch(text, /\[执行指令|\[编排指令/)
+  assert.equal(h.followups.length, 0)
+  assert.equal(h.selections.length, 0)
+
+  const again = await h.run(p, base)
+  assert.equal(again, base)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.routeText(), text)
+  assert.equal(JSON.stringify(base), original)
+})
+
+test('新的跳过消息会撤回旧任务上下文；随后按新任务重新评审', async (t) => {
+  const h = makeHarness({
+    mainProvider: 'workp', mainModel: 'worker-model',
+    scripts: [l1, l0],
+  })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent()
+  const p1 = h.payload(agent, '请直接完成这个中等复杂度的改动')
+  const first = await h.run(p1)
+  assert.equal(first.kind, 'enter')
+  const old = h.record()
+  assert.equal(old.level, 'L1')
+  assert.equal(old.same, true)
+  assert.equal(old.switched, false)
+  assert.match(h.routeText(), /当前对话模型与该工作模型一致/)
+  assert.match(h.routeText(), /\[执行指令 · L1 单干模式/)
+
+  const base2 = { kind: 'enter', messages: [] }
+  const p2 = h.payload(agent, '好的')
+  base2.messages = p2.messages
+  const second = await h.run(p2, base2)
+  assert.equal(second, base2)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.routeText(), '')
+  assert.equal(h.record(), null)
+
+  const p3 = h.payload(agent, '请说明另一个无关的普通问答问题')
+  await h.run(p3)
+  assert.equal(h.calls.length, 2)
+  const fresh = h.record()
+  assert.equal(fresh.level, 'L0')
+  assert.notEqual(fresh.id, old.id)
+
+  const p4 = h.payload(agent, '  a  ')
+  await h.run(p4)
+  assert.equal(h.calls.length, 2, '去空白后不足 minReviewChars 不应调用评审')
+  assert.equal(h.routeText(), '', '短消息也必须清掉上一任务的路由上下文')
+})
+
+test('L1 切模型：先 reject，idle 后切模型并重投；重投轮不再评审也不清空上下文', async (t) => {
+  const gate = deferred()
+  const h = makeHarness({ scripts: [l1], config: { verbose: true } })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent()
+  agent.whenIdle = () => gate.promise
+  const p1 = h.payload(agent, '请直接完成这个中等复杂度的代码改动')
+  const result = await h.run(p1)
+  assert.deepEqual(result, { kind: 'reject' })
+  const rec = h.record()
+  assert.equal(rec.level, 'L1')
+  assert.equal(rec.status, 'ok')
+  assert.equal(rec.selection, 'main/model')
+  assert.equal(rec.target, 'workp/worker-model')
+  assert.equal(rec.roleName, '工作模型')
+  assert.equal(rec.switched, true)
+  assert.equal(rec.same, false)
+  assert.match(h.routeText(), /本轮已切换到该工作模型/)
+  assert.match(h.routeText(), /不要调用 subagent \/ subagent_fork/)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.followups.length, 0)
+  assert.equal(h.selections.length, 0)
+  assert.equal(p1.messages.length, 1)
+
+  gate.resolve()
+  await waitFor(() => h.followups.length === 1, 'driven followup')
+  assert.deepEqual(h.selections, [{ sessionId: 's1', provider: 'workp', model: 'worker-model' }])
+  assert.equal(h.followups[0].sessionId, 's1')
+  const followup = h.followups[0].message
+  assert.notEqual(followup.id, p1.messages[0].id)
+  assert.equal(followup.role, 'user')
+  assert.deepEqual(followup.content, p1.messages[0].content)
+  assert.deepEqual(followup.source, { kind: 'user' })
+  const before = h.routeText()
+
+  const p2 = h.payload(agent, '', { messages: [followup] })
+  const base = { kind: 'enter', messages: [followup] }
+  const result2 = await h.run(p2, base)
+  assert.equal(result2, base)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.followups.length, 1)
+  assert.equal(h.selections.length, 1)
+  assert.equal(h.routeText(), before)
+  assert.equal(h.record().id, rec.id)
+})
+
+test('L2 初始化进度文件、携带 worker 与可展示的分工，并向模型发布编排指令', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-l2-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({ cwd: tmp, scripts: [l2] })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent('s-l2')
+  const p = h.payload(agent, '请团队并行梳理、实现并验收这个多模块改动')
+  const result = await h.run(p)
+  assert.deepEqual(result, { kind: 'reject' })
+  await waitFor(() => h.followups.length === 1, 'L2 followup')
+  const rec = h.record('s-l2')
+  assert.equal(rec.level, 'L2')
+  assert.equal(rec.status, 'ok')
+  assert.equal(rec.roleName, '编排模型')
+  assert.equal(rec.target, 'orgp/orchestrator-model')
+  assert.equal(rec.worker, 'workp/worker-model')
+  assert.equal(rec.same, false)
+  assert.equal(rec.switched, true)
+  assert.equal(rec.showPlan, true)
+  assert.equal(rec.plan.length, 2)
+  assert.equal(rec.plan[0].role, '架构师')
+  assert.equal(rec.plan[0].task, '梳理模块边界与实施顺序')
+  assert.equal(rec.plan[0].needs, '先读源码')
+  assert.equal(rec.plan[1].needs, '')
+  const expectedPath = path.join(tmp, '.agent-team', 'PROGRESS.md')
+  assert.equal(rec.progressPath, expectedPath)
+  assert.equal(fs.existsSync(expectedPath), true)
+  const file = fs.readFileSync(expectedPath, 'utf8')
+  assert.match(file, /架构师/)
+  assert.match(file, /验收者/)
+  assert.match(file, /s-l2/)
+  const text = h.routeText('s-l2')
+  assert.match(text, /\[编排指令 · L2 多Agent协作模式/)
+  assert.match(text, /本轮已切换到该编排模型/)
+  assert.match(text, /梳理模块边界与实施顺序/)
+  assert.match(text, /workp\/worker-model/)
+  assert.ok(text.includes(expectedPath))
+  assert.match(text, /同时最多并行 4 个子 Agent/)
+  assert.deepEqual(h.selections, [{ sessionId: 's-l2', provider: 'orgp', model: 'orchestrator-model' }])
+})
+
+test('verbose=false 只隐藏卡上的分工；模型指令仍含分工，记录仍保留审计数据', async (t) => {
+  const h = makeHarness({ config: { verbose: false }, scripts: [l2] })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent()
+  const p = h.payload(agent, '请团队并行梳理、实现并验收这个多模块改动')
+  await h.run(p)
+  await waitFor(() => h.followups.length === 1, 'L2 followup')
+  const rec = h.record()
+  assert.equal(rec.showPlan, false)
+  assert.equal(rec.plan.length, 2)
+  assert.equal(rec.progressPath, null)
+  assert.equal(rec.worker, 'workp/worker-model')
+  const text = h.routeText()
+  assert.match(text, /\[编排指令/)
+  assert.match(text, /架构师/)
+  assert.match(text, /验收者/)
+  assert.match(text, /暂不启用共享进度文件/)
+})
+
+test('仅建议模式只发布建议，不切模型、不创建进度文件、不注入执行指令', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-advice-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({ config: { mode: 'advice' }, cwd: tmp, scripts: [l2] })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent()
+  const p = h.payload(agent, '请团队并行梳理、实现并验收这个多模块改动')
+  const base = { kind: 'enter', messages: p.messages }
+  const result = await h.run(p, base)
+  assert.equal(result, base)
+  await sleep(15)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.selections.length, 0)
+  assert.equal(h.followups.length, 0)
+  const rec = h.record()
+  assert.equal(rec.mode, 'advice')
+  assert.equal(rec.status, 'ok')
+  assert.equal(rec.level, 'L2')
+  assert.equal(rec.target, 'orgp/orchestrator-model')
+  assert.equal(rec.worker, 'workp/worker-model')
+  assert.equal(rec.switched, false)
+  assert.equal(rec.showPlan, true)
+  assert.equal(rec.plan.length, 2)
+  assert.equal(rec.progressPath, null)
+  assert.equal(fs.existsSync(path.join(tmp, '.agent-team')), false)
+  const text = h.routeText()
+  assert.match(text, /仅建议模式/)
+  assert.doesNotMatch(text, /\[执行指令|\[编排指令/)
+  assert.match(text, /"mode":"advice"/)
+})
+
+test('评审模型无文本或返回非法内容时 fail-open，并把原因写入结果记录', async (t) => {
+  const h = makeHarness({ scripts: [{ text: '' }, { text: '不是 JSON' }] })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent()
+  const base1 = { kind: 'enter', messages: [] }
+  const p1 = h.payload(agent, '请完成第一件事，有足够长度')
+  base1.messages = p1.messages
+  assert.equal(await h.run(p1, base1), base1)
+  let rec = h.record()
+  assert.equal(rec.status, 'failed')
+  assert.equal(rec.mode, 'auto')
+  assert.equal(rec.level, null)
+  assert.match(rec.error, /评审模型未返回文本/)
+  assert.equal(rec.selection, 'main/model')
+  assert.equal(rec.target, null)
+  assert.match(h.routeText(), /fail-open/)
+  assert.equal(h.selections.length, 0)
+  assert.equal(h.followups.length, 0)
+
+  const base2 = { kind: 'enter', messages: [] }
+  const p2 = h.payload(agent, '请完成第二件事，也有足够长度')
+  base2.messages = p2.messages
+  assert.equal(await h.run(p2, base2), base2)
+  rec = h.record()
+  assert.equal(rec.status, 'failed')
+  assert.match(rec.error, /评审结果不是有效 JSON/)
+  assert.equal(h.calls.length, 2)
+  assert.equal(h.selections.length, 0)
+})
+
+test('过期路由不会再切模型；原请求 signal 中止会撤回上下文并取消重投', async (t) => {
+  const gate = deferred()
+  const h = makeHarness({ scripts: [l1, l0] })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent()
+  agent.whenIdle = () => gate.promise
+  const p1 = h.payload(agent, '请先完成第一件需要切换模型的修改')
+  assert.equal((await h.run(p1)).kind, 'reject')
+  const old = h.record()
+  const p2 = h.payload(agent, '算了，换成另一个普通问题')
+  assert.equal((await h.run(p2)).kind, 'enter')
+  const newer = h.record()
+  assert.equal(newer.level, 'L0')
+  assert.notEqual(newer.id, old.id)
+  gate.resolve()
+  await sleep(20)
+  assert.equal(h.selections.length, 0)
+  assert.equal(h.followups.length, 0)
+  assert.equal(h.record().id, newer.id)
+
+  const gate2 = deferred()
+  const h2 = makeHarness({ mainProvider: 'main', mainModel: 'model', scripts: [l1] })
+  t.after(() => h2.dispose())
+  const agent2 = h2.makeAgent('s-abort')
+  agent2.whenIdle = () => gate2.promise
+  const controller = new AbortController()
+  const p3 = h2.payload(agent2, '请完成这个需要切换模型的任务', { signal: controller.signal })
+  assert.equal((await h2.run(p3)).kind, 'reject')
+  assert.notEqual(h2.routeText('s-abort'), '')
+  controller.abort()
+  gate2.resolve()
+  await waitFor(() => h2.routeText('s-abort') === '', 'aborted route cleanup')
+  await sleep(10)
+  assert.equal(h2.selections.length, 0)
+  assert.equal(h2.followups.length, 0)
+})
+
+test('会话隔离与入口边界：子 Agent、后续步骤、非人工上下文和停用都不评审', async (t) => {
+  const h = makeHarness({ scripts: [l0, l0], cwd: undefined })
+  t.after(() => h.dispose())
+  const root = h.makeAgent('root', { cwd: undefined })
+  const sub = h.makeAgent('sub', { origin: 'subagent' })
+  const other = h.makeAgent('other')
+
+  assert.equal((await h.run(h.payload(sub, '子 Agent 输入不应评审'))).kind, 'enter')
+  assert.equal(h.calls.length, 0)
+  const late = h.payload(root, '后续步骤不当成新任务', { step: 2 })
+  assert.equal((await h.run(late)).kind, 'enter')
+  assert.equal(h.calls.length, 0)
+  const contextOnly = h.payload(root, '', {
+    messages: [{ id: 'ctx-only', role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '自动上下文' }] }],
+  })
+  assert.equal((await h.run(contextOnly)).kind, 'enter')
+  assert.equal(h.calls.length, 0)
+  h.config.enabled = false
+  assert.equal((await h.run(h.payload(root, '虽然够长但插件停用'))).kind, 'enter')
+  assert.equal(h.calls.length, 0)
+  h.config.enabled = true
+
+  const base = { kind: 'enter', messages: [] }
+  const pr = h.payload(root, '请回答问题一，文本足够长')
+  base.messages = pr.messages
+  const rejected = await h.run(pr, { kind: 'reject' })
+  assert.deepEqual(rejected, { kind: 'reject' })
+  assert.equal(h.calls.length, 0)
+
+  const p1 = h.payload(root, '请回答问题一，文本足够长')
+  assert.equal((await h.run(p1)).kind, 'enter')
+  assert.equal(h.calls.length, 1)
+  const r1 = h.record('root')
+  assert.equal(r1.level, 'L0')
+  assert.equal(h.routeText('other'), '')
+  const p2 = h.payload(other, '请回答问题二，文本也足够长')
+  assert.equal((await h.run(p2)).kind, 'enter')
+  assert.equal(h.calls.length, 2)
+  const r2 = h.record('other')
+  assert.equal(r2.level, 'L0')
+  assert.notEqual(r2.id, r1.id)
+  const rootBefore = h.routeText('root')
+  const otherBefore = h.routeText('other')
+  assert.notEqual(rootBefore, '')
+  assert.notEqual(otherBefore, '')
+
+  assert.equal((await h.run(h.payload(root, '继续'))).kind, 'enter')
+  assert.equal(h.calls.length, 2)
+  assert.equal(h.routeText('root'), '')
+  assert.equal(h.routeText('other'), otherBefore, '清空一个会话不能影响其他会话')
+})
+
+test('停用后撤回已发布的路由与指令，重新启用不复活旧记录', async (t) => {
+  const h = makeHarness({
+    mainProvider: 'workp', mainModel: 'worker-model',
+    scripts: [l1, l0],
+  })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent()
+  const first = await h.run(h.payload(agent, '请直接完成这个中等复杂度的改动'))
+  assert.equal(first.kind, 'enter')
+  assert.equal(h.record().level, 'L1')
+  assert.match(h.routeText(), /\[执行指令 · L1 单干模式/)
+
+  h.config.enabled = false
+  const skipped = await h.run(h.payload(agent, '插件停用后的用户消息不应再评审'))
+  assert.equal(skipped.kind, 'enter')
+  assert.equal(h.calls.length, 1, '停用后不应调用评审')
+  assert.equal(h.routeText(), '', '停用后动态上下文必须撤回旧指令')
+  assert.equal(h.record(), null)
+
+  h.config.enabled = true
+  assert.equal(h.routeText(), '', '重新启用不能复活未重新评审的旧记录')
+  await h.run(h.payload(agent, '请回答问题一，文本足够长'))
+  assert.equal(h.calls.length, 2)
+  assert.equal(h.record().level, 'L0')
+})

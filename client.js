@@ -1,6 +1,7 @@
 // client.js — dsh-Better-Agents-Collaboration 浏览器半侧：
 //   1) 「设置 → 多Agent协作增强」设置页（模型分工、行为选项）；
 //   2) 右侧边栏「多Agent分工面板」（评审分工表、子 Agent 实时状态、产物索引、进度区）。
+//   3) 对话内的评审结果卡：从运行时上下文快照提取结构化评审，展示路由与分工，不追加用户消息。
 // DSH 客户端模块系统的 lazy-CJS factory 格式；只用 React 内置能力，不引入其他插件的值。
 window.__ModuleLoader__.load({
   id: 'dsh-Better-Agents-Collaboration',
@@ -12,7 +13,7 @@ window.__ModuleLoader__.load({
     var h = React.createElement
 
     var NS = 'dsh-Better-Agents-Collaboration'
-    var inject = ['slots', 'configForms', 'remote', 'remote.models', 'remote.workspaceFiles', 'sidebarRightTabs']
+    var inject = ['slots', 'configForms', 'remote', 'remote.models', 'remote.workspaceFiles', 'sidebarRightTabs', 'uiConversation']
     // remote.workspaceFiles 已列入 inject（官方文件面板同样如此声明），确保挂载面板前服务已就绪；
     // 读取处仍保留 resolveFilesApi 双挂载兼容 + 不可用提示，精简客户端缺该服务时面板降级为错误横幅。
     var h0 = NS
@@ -23,6 +24,11 @@ window.__ModuleLoader__.load({
     var PROGRESS_FALLBACK = '.agent-team/PROGRESS.md'
     var PROGRESS_MAX_LINES = 400
     var PANEL_POLL_MS = 4000
+    // 与 Host 侧 index.mjs 对齐：评审记录编码在动态运行时上下文的一个 section 内。
+    var ROUTE_CONTEXT_NAME = 'better-agents-collaboration:route'
+    var ROUTE_RECORD_PREFIX = 'BA_COLLAB_ROUTE_V1 '
+    var REVIEW_KIND = 'better-agents-collaboration-review'
+    var REVIEW_ID_PREFIX = 'ba-review-'
 
     var ROLE_DEFS = [
       { key: 'review', label: '评审模型', desc: '每个新任务先由它评审「是否需要多 Agent 协作」。留空 = 自动识别 Pro 级模型（如 deepseek-v4-pro）。' },
@@ -322,7 +328,7 @@ window.__ModuleLoader__.load({
 
       var head = h('div', { key: 'head' },
         h('h1', { style: S.h1 }, '多Agent协作增强'),
-        h('p', { style: S.lead }, '每个新任务先由评审模型（默认 Pro 级）判断是否需要多 Agent：无需协作时沿用当前模型；简单任务交给工作模型（默认 Flash 级）单干；复杂任务交给编排模型（默认 Pro 级）拆分并分派子 Agent。评审结论始终显示在对话中。')
+        h('p', { style: S.lead }, '每个新任务先由评审模型（默认 Pro 级）判断是否需要多 Agent：无需协作时沿用当前模型；简单任务交给工作模型（默认 Flash 级）单干；复杂任务交给编排模型（默认 Pro 级）拆分并分派子 Agent。评审结论与分工以独立结果卡显示在对话中，不以用户消息或额外执行指令打断会话。')
       )
 
       if (!ready) {
@@ -362,7 +368,7 @@ window.__ModuleLoader__.load({
         }),
         h(Row, {
           title: '工作模式',
-          desc: '自动模式会实际切换模型并自动编排；仅建议模式只输出评审结论，不改变当前模型，也不注入执行指令。',
+          desc: '自动模式会实际切换模型并自动编排；仅建议模式只在结果卡显示评审结论与建议，不改变当前模型，也不注入执行指令。',
           control: h('select', {
             value: current.mode,
             disabled: disabled,
@@ -383,7 +389,7 @@ window.__ModuleLoader__.load({
         h('div', { style: S.cardTitle }, '行为选项'),
         h(Row, {
           title: '对话中显示完整评审结论',
-          desc: '开启时在结论里附上评审给出的分工建议（L2）；关闭时只显示等级与理由，减少对话噪音。',
+          desc: '开启时在评审结果卡中附上评审给出的分工建议（L2）；关闭时只显示等级、理由与路由，减少对话噪音。',
           first: true,
           control: h('input', { type: 'checkbox', checked: !!current.verbose, disabled: disabled, onChange: toggle('verbose'), style: Object.assign({}, S.check, { display: 'block', marginLeft: 'auto' }), 'aria-label': '对话中显示完整评审结论' }),
         }),
@@ -631,6 +637,244 @@ window.__ModuleLoader__.load({
       var s = String(text == null ? '' : text)
       if (s.length <= max) return s
       return s.slice(0, max - 1) + '…'
+    }
+
+    // ───────── 对话内评审结果卡（非侵入式、只读的结果展示） ─────────
+    function clipField(value, max) {
+      var s = String(value == null ? '' : value)
+      return s.length <= max ? s : s.slice(0, max)
+    }
+
+    function parseReviewRecord(sectionText) {
+      if (typeof sectionText !== 'string') return null
+      var lines = sectionText.split(/\r?\n/)
+      var payload = null
+      for (var i = 0; i < lines.length; i++) {
+        if (lines[i].indexOf(ROUTE_RECORD_PREFIX) === 0) {
+          payload = lines[i].slice(ROUTE_RECORD_PREFIX.length)
+          break
+        }
+      }
+      if (!payload) return null
+      var raw
+      try { raw = JSON.parse(payload) } catch (e) { return null }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.v !== 1) return null
+      if (typeof raw.id !== 'string' || !raw.id || raw.id.length > 160) return null
+      if (raw.status !== 'ok' && raw.status !== 'failed' && raw.status !== 'no-target') return null
+      var level = (raw.level === 'L0' || raw.level === 'L1' || raw.level === 'L2') ? raw.level : null
+      if (raw.status !== 'failed' && !level) return null
+      var plan = []
+      if (Array.isArray(raw.plan)) {
+        // 先跳过损坏项再截到 6 项：坏数据不应挤掉后续有效分工。
+        for (var pi = 0; pi < raw.plan.length && plan.length < 6; pi++) {
+          var item = raw.plan[pi]
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+          plan.push({ role: clipField(item.role, 80), task: clipField(item.task, 300), needs: clipField(item.needs, 200) })
+        }
+      }
+      return {
+        v: 1,
+        id: raw.id,
+        at: (typeof raw.at === 'number' && isFinite(raw.at)) ? raw.at : 0,
+        mode: raw.mode === 'advice' ? 'advice' : 'auto',
+        status: raw.status,
+        level: level,
+        reason: clipField(raw.reason, 320),
+        error: clipField(raw.error, 600),
+        plan: plan,
+        selection: clipField(raw.selection || '（未知模型）', 220),
+        roleName: typeof raw.roleName === 'string' ? clipField(raw.roleName, 40) : null,
+        target: typeof raw.target === 'string' ? clipField(raw.target, 220) : null,
+        worker: typeof raw.worker === 'string' ? clipField(raw.worker, 220) : null,
+        same: typeof raw.same === 'boolean' ? raw.same : null,
+        switched: raw.switched === true,
+        progressPath: typeof raw.progressPath === 'string' ? clipField(raw.progressPath, 1000) : null,
+        showPlan: raw.showPlan === true,
+      }
+    }
+
+    // 仅识别 append 的 runtime-context snapshot；同一记录仍可随其他上下文变化更新同一张卡。
+    function reviewSnapshotFromEvent(event) {
+      if (!event || event.type !== 'user/message' || event.surfaceOp !== 'append') return null
+      var source = event.data && event.data.source
+      if (!source || source.kind !== 'runtime-context' || source.form !== 'snapshot' || !Array.isArray(source.sections)) return null
+      var route = null
+      var residual = []
+      for (var i = 0; i < source.sections.length; i++) {
+        var section = source.sections[i]
+        if (!section || typeof section.name !== 'string' || typeof section.text !== 'string') continue
+        if (section.name === ROUTE_CONTEXT_NAME) {
+          if (!route) route = section
+          continue
+        }
+        if (section.text) residual.push({ name: clipField(section.name, 160), text: clipField(section.text, 30000) })
+      }
+      if (!route) return null
+      var record = parseReviewRecord(route.text)
+      if (!record) return null
+      return {
+        record: record,
+        residual: residual,
+        seq: (typeof event.seq === 'number' && isFinite(event.seq)) ? event.seq : 0,
+        time: (typeof event.time === 'number' && isFinite(event.time)) ? event.time : 0,
+      }
+    }
+
+    function reviewContextLocation(context) {
+      if (context && context.start && context.start.location) return context.start.location
+      if (context && Array.isArray(context.matches) && context.matches[0] && context.matches[0].location) return context.matches[0].location
+      return { kind: 'unresolved' }
+    }
+
+    var reviewConversationDefinition = {
+      kind: REVIEW_KIND,
+      target: 'chat',
+      match: function (event) {
+        var snapshot = reviewSnapshotFromEvent(event)
+        if (!snapshot) return null
+        // 独占该快照的 chat 渲染，避免同一份内部路由指令被通用上下文行显示；
+        // 同快照内的其他运行时上下文由结果卡的可折叠区保留展示。
+        return { id: REVIEW_ID_PREFIX + snapshot.record.id, role: 'start', exclusive: true }
+      },
+      start: function (context, match) {
+        var snapshot = reviewSnapshotFromEvent(match.event)
+        if (!snapshot) throw new Error('评审结果卡缺少可解析的运行时上下文记录')
+        return { record: snapshot.record, residual: snapshot.residual, anchorSeq: snapshot.seq, seq: snapshot.seq, time: snapshot.time }
+      },
+      update: function (context, match) {
+        var snapshot = reviewSnapshotFromEvent(match.event)
+        if (!snapshot || snapshot.record.id !== context.state.record.id) return context.state
+        return Object.assign({}, context.state, { record: snapshot.record, residual: snapshot.residual, seq: snapshot.seq, time: snapshot.time })
+      },
+      buildViewNode: function (context) {
+        var state = context && context.state
+        if (!state || !state.record) return null
+        return {
+          key: context.key,
+          kind: REVIEW_KIND,
+          id: context.id,
+          target: 'chat',
+          anchorSeq: state.anchorSeq,
+          location: reviewContextLocation(context),
+          visibility: 'visible',
+          groupTree: undefined,
+          data: { record: state.record, residual: state.residual || [], snapshotSeq: state.seq, snapshotTime: state.time },
+        }
+      },
+    }
+
+    function reviewPresentation(record) {
+      var r = record || {}
+      var selection = r.selection || '（未知模型）'
+      var target = r.target || ''
+      if (r.status === 'failed') {
+        var failureNote = '评审调用失败，已按 fail-open 策略沿用当前模型，未切换。'
+        if (r.error) failureNote += ' 原因：' + r.error
+        return { badge: '评审未完成', tone: 'danger', title: '评审未完成：沿用当前模型', lines: ['当前模型：' + selection], note: failureNote }
+      }
+      if (r.mode === 'advice') {
+        if (r.level === 'L0') {
+          return { badge: 'L0 · 仅建议', tone: 'neutral', title: '无需多 Agent（仅建议）', lines: ['当前模型：' + selection], note: '仅建议模式：不切换模型，不注入执行指令。' }
+        }
+        var roleWord = r.roleName || (r.level === 'L2' ? '编排模型' : '工作模型')
+        var adviceLines = ['当前模型：' + selection]
+        adviceLines.push(target ? ('建议' + roleWord + '：' + target + (r.same === true ? '（与当前相同）' : '（未切换）')) : ('未找到可用的建议' + roleWord + '，保持当前模型'))
+        return { badge: r.level + ' · 仅建议', tone: 'brand', title: r.level === 'L2' ? '仅建议：启用多 Agent 协作' : '仅建议：由工作模型单干', lines: adviceLines, note: '仅建议模式：不切换模型，不注入执行指令。' }
+      }
+      if (r.level === 'L0') {
+        return { badge: 'L0 · 无需协作', tone: 'neutral', title: '无需多 Agent：沿用当前模型', lines: ['当前模型：' + selection], note: '' }
+      }
+      if (r.status === 'no-target') {
+        return { badge: r.level + ' · 目标不可用', tone: 'danger', title: r.level === 'L2' ? '建议启用多 Agent，但目标模型不可用' : '建议由工作模型单干，但目标模型不可用', lines: ['当前模型：' + selection + '（沿用）', r.roleName ? ('目标角色：' + r.roleName) : ''].filter(Boolean), note: '未切换模型；已按 fail-open 策略继续当前模型。' }
+      }
+      if (r.level === 'L1') {
+        return { badge: 'L1 · 单干', tone: 'brand', title: '不启用多 Agent：由工作模型单干', lines: ['执行模型：' + target + '（工作模型）', r.switched ? ('已从当前模型 ' + selection + ' 切换') : '与当前模型相同，沿用当前模型'], note: '' }
+      }
+      if (r.level === 'L2') {
+        return { badge: 'L2 · 多 Agent 协作', tone: 'brand', title: '启用多 Agent 协作', lines: ['执行模型：' + target + '（编排模型）', r.switched ? ('已从当前模型 ' + selection + ' 切换') : '与当前模型相同，沿用当前模型'], note: '' }
+      }
+      return { badge: '未识别', tone: 'danger', title: '评审记录不完整，沿用当前模型', lines: ['当前模型：' + selection], note: '' }
+    }
+
+    var RS = {
+      root: { border: '1px solid ' + C.border, borderRadius: C.radius, background: 'var(--dsw-alias-bg-layer-1, transparent)', padding: '11px 13px', display: 'flex', flexDirection: 'column', gap: 6, color: C.label, fontSize: 13, lineHeight: '19px', boxSizing: 'border-box', minWidth: 0, width: '100%' },
+      head: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+      kicker: { fontSize: 11.5, fontWeight: 650, letterSpacing: 0.2, color: C.secondary },
+      time: { marginLeft: 'auto', fontSize: 11.5, color: C.secondary },
+      title: { fontSize: 14, lineHeight: '21px', fontWeight: 650, wordBreak: 'break-word' },
+      model: { fontSize: 12.5, lineHeight: '19px', color: C.label, wordBreak: 'break-word' },
+      reason: { fontSize: 12.5, lineHeight: '19px', color: C.label, wordBreak: 'break-word' },
+      reasonLabel: { color: C.secondary },
+      sectionTitle: { fontSize: 11.5, fontWeight: 650, color: C.secondary, marginTop: 2, letterSpacing: 0.2 },
+      planRow: { display: 'flex', gap: 7, alignItems: 'flex-start', paddingTop: 6, marginTop: 6, borderTop: '1px solid ' + C.border },
+      planIndex: { flex: '0 0 auto', minWidth: 18, height: 18, lineHeight: '18px', textAlign: 'center', borderRadius: 5, background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16))', fontSize: 11, color: C.secondary },
+      planMain: { flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 },
+      role: { fontWeight: 650, fontSize: 12.5 },
+      task: { fontSize: 12.5, lineHeight: '19px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
+      needs: { fontSize: 11.5, lineHeight: '18px', color: C.secondary, wordBreak: 'break-word' },
+      meta: { fontSize: 11.5, lineHeight: '18px', color: C.secondary, wordBreak: 'break-word' },
+      mono: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 11.5, wordBreak: 'break-all' },
+      note: { fontSize: 11.5, lineHeight: '18px', color: C.secondary, whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
+      error: { fontSize: 11.5, lineHeight: '18px', color: C.danger, whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
+      details: { borderTop: '1px solid ' + C.border, paddingTop: 6, marginTop: 2 },
+      summary: { cursor: 'pointer', fontSize: 11.5, color: C.secondary, lineHeight: '18px', outline: 'none' },
+      ctx: { marginTop: 6 },
+      ctxName: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 10.5, color: C.secondary, marginBottom: 3, wordBreak: 'break-all' },
+      pre: { margin: 0, maxHeight: 180, overflowY: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 11, lineHeight: '17px', color: C.label, background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08))', borderRadius: 7, padding: '6px 8px' },
+    }
+
+    function ReviewResultCard(props) {
+      var data = props && props.node && props.node.data
+      if (!data || !data.record) return null
+      var r = data.record
+      var view = reviewPresentation(r)
+      var plan = Array.isArray(r.plan) ? r.plan : []
+      var residual = Array.isArray(data.residual) ? data.residual : []
+      var time = fmtClock(r.at)
+      var children = [
+        h('div', { key: 'head', style: RS.head },
+          h('span', { style: RS.kicker }, '协作路由评审'),
+          pill(view.badge, view.tone),
+          time ? h('span', { style: RS.time }, time) : null
+        ),
+        h('div', { key: 'title', style: RS.title }, view.title),
+      ]
+      view.lines.forEach(function (line, i) { children.push(h('div', { key: 'line' + i, style: RS.model }, line)) })
+      if (r.reason) {
+        children.push(h('div', { key: 'reason', style: RS.reason }, h('span', { style: RS.reasonLabel }, '评审理由：'), r.reason))
+      }
+      if (r.showPlan && plan.length) {
+        children.push(h('div', { key: 'plan-title', style: RS.sectionTitle }, '建议分工'))
+        plan.forEach(function (p, i) {
+          children.push(h('div', { key: 'plan' + i, style: RS.planRow },
+            h('span', { style: RS.planIndex }, String(i + 1)),
+            h('div', { style: RS.planMain },
+              h('div', { style: RS.role }, p.role || '子任务'),
+              p.task ? h('div', { style: RS.task }, p.task) : null,
+              p.needs ? h('div', { style: RS.needs }, '依赖 / 说明：' + p.needs) : null
+            )
+          ))
+        })
+      }
+      if (r.level === 'L2' && r.worker) {
+        children.push(h('div', { key: 'worker', style: RS.meta }, '子 Agent 建议工作模型：' + r.worker))
+      }
+      if (r.level === 'L2' && r.progressPath) {
+        children.push(h('div', { key: 'progress', style: RS.meta }, '共享进度文件：', h('span', { style: RS.mono }, r.progressPath)))
+      }
+      if (view.note) children.push(h('div', { key: 'note', style: r.status === 'failed' ? RS.error : RS.note }, view.note))
+      if (residual.length) {
+        children.push(h('details', { key: 'context', style: RS.details },
+          h('summary', { style: RS.summary }, '展开同一上下文快照中的其他 ' + residual.length + ' 项'),
+          residual.map(function (section, i) {
+            return h('div', { key: 'ctx' + i, style: RS.ctx },
+              h('div', { style: RS.ctxName }, section.name),
+              h('pre', { style: RS.pre }, section.text)
+            )
+          })
+        ))
+      }
+      return h('div', { style: RS.root, 'data-better-agents-review': r.id }, children)
     }
 
     // 面板样式
@@ -917,6 +1161,16 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // 对话内评审结果卡：只读展示运行时上下文中的路由记录，不写入会话、不发消息、不改变模型。
+      ctx.effect(function () {
+        return ctx.uiConversation.events.register(reviewConversationDefinition)
+      })
+      ctx.effect(function () {
+        return ctx.slots.inject('conversation.chat.node', function () {
+          return ctx.slots.register({ name: 'conversation.chat.node', key: REVIEW_KIND }, ReviewResultCard)
+        })
+      })
+
       // 右侧边栏「多Agent分工面板」：① 注册页签类型（同时决定引导页入口） ② 注册该类型的正文
       ctx.effect(function () {
         return ctx.sidebarRightTabs.register({
@@ -970,9 +1224,14 @@ window.__ModuleLoader__.load({
       describeMode: describeMode,
       subStatusOf: subStatusOf,
       BoardTab: BoardTab,
+      ReviewResultCard: ReviewResultCard,
+      reviewPresentation: reviewPresentation,
+      parseReviewRecord: parseReviewRecord,
+      reviewSnapshotFromEvent: reviewSnapshotFromEvent,
+      reviewConversationDefinition: reviewConversationDefinition,
       SettingsSection: SettingsSection,
       resolveFilesApi: resolveFilesApi,
-      constants: { TAB_ID: TAB_ID, TAB_KIND: TAB_KIND, PROGRESS_FALLBACK: PROGRESS_FALLBACK, PROGRESS_MAX_LINES: PROGRESS_MAX_LINES, PANEL_POLL_MS: PANEL_POLL_MS },
+      constants: { TAB_ID: TAB_ID, TAB_KIND: TAB_KIND, PROGRESS_FALLBACK: PROGRESS_FALLBACK, PROGRESS_MAX_LINES: PROGRESS_MAX_LINES, PANEL_POLL_MS: PANEL_POLL_MS, ROUTE_CONTEXT_NAME: ROUTE_CONTEXT_NAME, ROUTE_RECORD_PREFIX: ROUTE_RECORD_PREFIX, REVIEW_KIND: REVIEW_KIND, REVIEW_ID_PREFIX: REVIEW_ID_PREFIX },
     }
     return module.exports
   },
