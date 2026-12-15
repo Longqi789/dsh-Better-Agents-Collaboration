@@ -1,0 +1,979 @@
+// client.js — dsh-Better-Agents-Collaboration 浏览器半侧：
+//   1) 「设置 → 多Agent协作增强」设置页（模型分工、行为选项）；
+//   2) 右侧边栏「多Agent分工面板」（评审分工表、子 Agent 实时状态、产物索引、进度区）。
+// DSH 客户端模块系统的 lazy-CJS factory 格式；只用 React 内置能力，不引入其他插件的值。
+window.__ModuleLoader__.load({
+  id: 'dsh-Better-Agents-Collaboration',
+  factory: function (require) {
+    var module = { exports: {} }
+    var exports = module.exports
+    Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' })
+    var React = require('react')
+    var h = React.createElement
+
+    var NS = 'dsh-Better-Agents-Collaboration'
+    var inject = ['slots', 'configForms', 'remote', 'remote.models', 'remote.workspaceFiles', 'sidebarRightTabs']
+    // remote.workspaceFiles 已列入 inject（官方文件面板同样如此声明），确保挂载面板前服务已就绪；
+    // 读取处仍保留 resolveFilesApi 双挂载兼容 + 不可用提示，精简客户端缺该服务时面板降级为错误横幅。
+    var h0 = NS
+
+    // 右侧边栏页签身份（id 全局唯一，也是 sidebar.right.pane.tab 槽位的业务 key）
+    var TAB_ID = 'dsh-Better-Agents-Collaboration'
+    var TAB_KIND = 'betteragentscollaboration'
+    var PROGRESS_FALLBACK = '.agent-team/PROGRESS.md'
+    var PROGRESS_MAX_LINES = 400
+    var PANEL_POLL_MS = 4000
+
+    var ROLE_DEFS = [
+      { key: 'review', label: '评审模型', desc: '每个新任务先由它评审「是否需要多 Agent 协作」。留空 = 自动识别 Pro 级模型（如 deepseek-v4-pro）。' },
+      { key: 'orchestrator', label: '编排模型', desc: 'L2 复杂任务的主编排者：读需求、拆分任务、分派子 Agent 并收尾。留空 = 自动识别 Pro 级模型。' },
+      { key: 'worker', label: '工作模型', desc: 'L1 简单任务的执行模型，也是 L2 中子 Agent 建议使用的模型。留空 = 自动识别 Flash 级模型（如 deepseek-v4-flash）。' },
+    ]
+
+    // ───────────── 小工具 ─────────────
+    function modelKey(provider, model) {
+      if (!provider || !model) return ''
+      return provider + ' :: ' + model
+    }
+    function parseModelKey(value) {
+      var s = String(value || '')
+      var i = s.indexOf(' :: ')
+      if (i < 0) return ['', '']
+      return [s.slice(0, i), s.slice(i + 4)]
+    }
+
+    function numOr(v, fallback) {
+      var n = Number(v)
+      return Number.isFinite(n) ? n : fallback
+    }
+
+    function toDraft(value) {
+      var v = value || {}
+      return {
+        enabled: v.enabled !== false,
+        mode: v.mode === 'advice' ? 'advice' : 'auto',
+        review: modelKey(v.reviewProvider, v.reviewModel),
+        orchestrator: modelKey(v.orchestratorProvider, v.orchestratorModel),
+        worker: modelKey(v.workerProvider, v.workerModel),
+        verbose: v.verbose !== false,
+        autoLog: v.autoLog !== false,
+        maxSubagents: numOr(v.maxSubagents, 4),
+        reviewTimeoutMs: numOr(v.reviewTimeoutMs, 45000),
+        minReviewChars: numOr(v.minReviewChars, 4),
+        progressFile: v.progressFile === undefined || v.progressFile === null ? '.agent-team/PROGRESS.md' : String(v.progressFile),
+        skipPatterns: v.skipPatterns === undefined || v.skipPatterns === null ? '' : String(v.skipPatterns),
+      }
+    }
+
+    // 只提交发生变化的字段（返回 Host 字段名 → 值）
+    function buildPatch(draft, baseline) {
+      var patch = {}
+      if (draft.enabled !== baseline.enabled) patch.enabled = !!draft.enabled
+      if (draft.mode !== baseline.mode) patch.mode = draft.mode === 'advice' ? 'advice' : 'auto'
+      for (var i = 0; i < ROLE_DEFS.length; i++) {
+        var role = ROLE_DEFS[i].key
+        if (draft[role] !== baseline[role]) {
+          var pair = parseModelKey(draft[role])
+          patch[role + 'Provider'] = pair[0]
+          patch[role + 'Model'] = pair[1]
+        }
+      }
+      if (draft.verbose !== baseline.verbose) patch.verbose = !!draft.verbose
+      if (draft.autoLog !== baseline.autoLog) patch.autoLog = !!draft.autoLog
+      if (Number(draft.maxSubagents) !== Number(baseline.maxSubagents)) patch.maxSubagents = Number(draft.maxSubagents)
+      if (Number(draft.reviewTimeoutMs) !== Number(baseline.reviewTimeoutMs)) patch.reviewTimeoutMs = Number(draft.reviewTimeoutMs)
+      if (Number(draft.minReviewChars) !== Number(baseline.minReviewChars)) patch.minReviewChars = Number(draft.minReviewChars)
+      if (String(draft.progressFile) !== String(baseline.progressFile)) patch.progressFile = String(draft.progressFile || '').trim() || '.agent-team/PROGRESS.md'
+      if (String(draft.skipPatterns) !== String(baseline.skipPatterns)) patch.skipPatterns = String(draft.skipPatterns || '')
+      return patch
+    }
+
+    // 数值校验：返回错误字符串或 ''
+    function validateDraft(draft) {
+      var maxSub = Number(draft.maxSubagents)
+      if (!Number.isFinite(maxSub) || maxSub < 1 || maxSub > 12 || Math.round(maxSub) !== maxSub) return '最大并行子 Agent 数需为 1~12 的整数'
+      var timeout = Number(draft.reviewTimeoutMs)
+      if (!Number.isFinite(timeout) || timeout < 2000 || timeout > 120000) return '评审超时需为 2000~120000 之间的毫秒数'
+      var minChars = Number(draft.minReviewChars)
+      if (!Number.isFinite(minChars) || minChars < 0 || minChars > 500) return '最小评审长度需为 0~500 之间的数字'
+      return ''
+    }
+
+    // ───────────── 样式（使用 DSH 主题变量，跟随深/浅色） ─────────────
+    var C = {
+      label: 'var(--dsw-alias-label-primary, inherit)',
+      secondary: 'var(--dsw-alias-label-secondary, #8a8f98)',
+      border: 'var(--dsw-alias-border-l2, rgba(128,128,128,.25))',
+      borderStrong: 'var(--dsw-alias-border-l3, rgba(128,128,128,.4))',
+      bg: 'var(--dsw-alias-bg-layer-1, transparent)',
+      brand: 'var(--dsw-alias-brand-primary, #4d6bfe)',
+      danger: 'var(--dsw-alias-state-danger-primary, #d14343)',
+      success: 'var(--dsw-alias-state-success-primary, #2f9e5f)',
+      radius: 12,
+    }
+    var S = {
+      page: { maxWidth: 820, margin: '0 auto', padding: '8px 4px 56px', display: 'flex', flexDirection: 'column', gap: 16, color: C.label, fontSize: 14, lineHeight: '20px' },
+      h1: { fontSize: 20, fontWeight: 650, lineHeight: '28px', margin: 0 },
+      lead: { color: C.secondary, fontSize: 13, lineHeight: '20px', margin: 0 },
+      card: { border: '1px solid ' + C.border, borderRadius: C.radius, background: C.bg, padding: '4px 18px' },
+      cardTitle: { fontSize: 13, fontWeight: 600, color: C.secondary, padding: '12px 0 2px', letterSpacing: 0.2 },
+      row: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 20, padding: '14px 0', borderTop: '1px solid ' + C.border },
+      rowFirst: { borderTop: 'none' },
+      rowText: { minWidth: 0, flex: '1 1 260px' },
+      rowTitle: { fontSize: 14, lineHeight: '20px' },
+      rowDesc: { fontSize: 12, lineHeight: '18px', color: C.secondary, marginTop: 3 },
+      control: { flex: '0 0 auto', width: 300, maxWidth: '100%' },
+      select: { width: '100%', boxSizing: 'border-box', padding: '7px 9px', borderRadius: 8, border: '1px solid ' + C.borderStrong, background: C.bg, color: C.label, fontSize: 13, colorScheme: 'light dark' },
+      input: { width: '100%', boxSizing: 'border-box', padding: '7px 9px', borderRadius: 8, border: '1px solid ' + C.borderStrong, background: C.bg, color: C.label, fontSize: 13 },
+      textarea: { width: '100%', boxSizing: 'border-box', minHeight: 96, padding: '8px 10px', borderRadius: 8, border: '1px solid ' + C.borderStrong, background: C.bg, color: C.label, fontSize: 12, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', lineHeight: '18px', resize: 'vertical' },
+      check: { width: 16, height: 16, accentColor: C.brand, cursor: 'pointer', margin: 0 },
+      actions: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 2 },
+      btnPrimary: { padding: '7px 18px', borderRadius: 8, border: 'none', background: C.brand, color: '#fff', fontSize: 13, fontWeight: 550, cursor: 'pointer' },
+      btnGhost: { padding: '7px 14px', borderRadius: 8, border: '1px solid ' + C.borderStrong, background: 'transparent', color: C.label, fontSize: 13, cursor: 'pointer' },
+      btnDisabled: { opacity: 0.45, cursor: 'not-allowed' },
+      ok: { color: C.success, fontSize: 12, lineHeight: '18px' },
+      err: { color: C.danger, fontSize: 12, lineHeight: '18px' },
+      hint: { color: C.secondary, fontSize: 12, lineHeight: '18px', marginTop: 6 },
+      badge: { display: 'inline-block', padding: '1px 8px', borderRadius: 999, border: '1px solid ' + C.border, fontSize: 11, color: C.secondary, marginLeft: 6 },
+    }
+
+    function Row(props) {
+      // props: { title, desc, control, first, hint }
+      return h('div', { style: props.first ? Object.assign({}, S.row, S.rowFirst) : S.row },
+        h('div', { style: S.rowText },
+          h('div', { style: S.rowTitle }, props.title, props.badge ? h('span', { style: S.badge }, props.badge) : null),
+          props.desc ? h('div', { style: S.rowDesc }, props.desc) : null,
+          props.hint ? h('div', { style: S.hint }, props.hint) : null
+        ),
+        props.control ? h('div', { style: S.control }, props.control) : null
+      )
+    }
+
+    // ───────────── 模型目录 ─────────────
+    // 兼容两种服务挂载方式：ctx.remote.models 或 ctx['remote.models']
+    function resolveModelsApi(pluginCtx) {
+      if (!pluginCtx) return null
+      var remote = null
+      try { remote = pluginCtx.remote } catch (e) { remote = null }
+      if (remote && remote.models && typeof remote.models.catalog === 'function') return remote.models
+      var dotted = null
+      try { dotted = pluginCtx['remote.models'] } catch (e) { dotted = null }
+      if (dotted && typeof dotted.catalog === 'function') return dotted
+      return null
+    }
+
+    function useCatalog(pluginCtx) {
+      var state = React.useState({ status: 'loading', groups: [], error: '' })
+      var cat = state[0]
+      var setCat = state[1]
+      React.useEffect(function () {
+        var alive = true
+        var models = resolveModelsApi(pluginCtx)
+        if (!models) {
+          setCat({ status: 'error', groups: [], error: '当前客户端未提供远程模型目录（remote.models 不可用）' })
+          return
+        }
+        Promise.resolve().then(function () { return models.catalog() }).then(function (res) {
+          if (!alive) return
+          if (res && res.ok === false) {
+            var emsg = res.error && (res.error.message || res.error.code)
+            setCat({ status: 'error', groups: [], error: String(emsg || '加载模型目录失败') })
+            return
+          }
+          var value = (res && res.value) ? res.value : res
+          var groups = (value && Array.isArray(value.groups)) ? value.groups : []
+          setCat({ status: 'ready', groups: groups, error: '' })
+        }, function (err) {
+          if (alive) setCat({ status: 'error', groups: [], error: String(err && err.message || err) })
+        })
+        return function () { alive = false }
+      }, [])
+      return cat
+    }
+
+    function flattenModels(groups) {
+      var out = []
+      var gs = Array.isArray(groups) ? groups : []
+      for (var i = 0; i < gs.length; i++) {
+        var g = gs[i] || {}
+        var ms = Array.isArray(g.models) ? g.models : []
+        for (var j = 0; j < ms.length; j++) {
+          var m = ms[j] || {}
+          if (!m.id || !g.id) continue
+          out.push({
+            groupId: g.id,
+            groupName: g.name || g.id,
+            id: m.id,
+            name: m.name || m.id,
+            value: modelKey(g.id, m.id),
+          })
+        }
+      }
+      return out
+    }
+
+    function ModelSelect(props) {
+      // props: { value, onChange, catalog, disabled }
+      var value = props.value || ''
+      var catalog = props.catalog
+      var flat = flattenModels(catalog.groups)
+      var groups = []
+      var index = {}
+      for (var i = 0; i < flat.length; i++) {
+        var e = flat[i]
+        if (!index[e.groupId]) {
+          index[e.groupId] = { id: e.groupId, name: e.groupName, items: [] }
+          groups.push(index[e.groupId])
+        }
+        index[e.groupId].items.push(e)
+      }
+      var known = false
+      for (var k = 0; k < flat.length; k++) if (flat[k].value === value) { known = true; break }
+      if (value && !known) {
+        var p = parseModelKey(value)
+        groups.push({ id: '__current__', name: '当前配置（不在目录中）', items: [{ value: value, name: p[0] + ' / ' + p[1] }] })
+      }
+      var options = [h('option', { key: '__auto__', value: '' }, '自动识别（推荐）')]
+      for (var gi = 0; gi < groups.length; gi++) {
+        var g = groups[gi]
+        options.push(h('optgroup', { key: g.id, label: g.name },
+          g.items.map(function (it) {
+            return h('option', { key: it.value, value: it.value }, it.name + '（' + it.id + '）')
+          })
+        ))
+      }
+      return h('select', {
+        value: value,
+        disabled: !!props.disabled,
+        onChange: function (e) { props.onChange(e.target.value) },
+        style: S.select,
+        'aria-label': props.ariaLabel,
+      }, options)
+    }
+
+    // ───────────── 主页面 ─────────────
+    function SettingsSection(props) {
+      var snapshot = props.useConfigForm(function (value) { return value })
+      var cat = useCatalog(props.pluginCtx)
+      var draftState = React.useState(null)
+      var draft = draftState[0]
+      var setDraft = draftState[1]
+      var busyState = React.useState(false)
+      var busy = busyState[0]
+      var setBusy = busyState[1]
+      var statusState = React.useState(null)
+      var status = statusState[0]
+      var setStatus = statusState[1]
+      var moreState = React.useState(false)
+      var showMore = moreState[0]
+      var setShowMore = moreState[1]
+
+      var ready = !!snapshot && snapshot.status === 'ready'
+      var writable = ready && snapshot.writable === true
+      var baseline = toDraft(snapshot && snapshot.value)
+      var current = draft || baseline
+      var patch = buildPatch(current, baseline)
+      var dirtyCount = Object.keys(patch).length
+      var disabled = !writable || busy
+
+      function update(fields) {
+        setDraft(Object.assign({}, current, fields))
+        if (status) setStatus(null)
+      }
+      function toggle(key) {
+        return function () { update({ [key]: !current[key] }) }
+      }
+      function num(key) {
+        return function (e) {
+          var raw = e.target.value
+          update({ [key]: raw === '' ? '' : Number(raw) })
+        }
+      }
+
+      function onSave() {
+        var verr = validateDraft(current)
+        if (verr) { setStatus({ kind: 'error', message: verr }); return }
+        var p = buildPatch(current, baseline)
+        if (!Object.keys(p).length) { setStatus({ kind: 'info', message: '没有需要保存的修改。' }); return }
+        setBusy(true)
+        setStatus(null)
+        Promise.resolve().then(function () { return props.saveChanges(p) }).then(function (res) {
+          setBusy(false)
+          if (res && res.ok) {
+            setDraft(null)
+            setStatus({ kind: 'ok', message: '已保存。新设置立即生效，用于之后的评审与路由。' })
+          } else {
+            setStatus({ kind: 'error', message: '保存失败：' + String(res && res.error || '未知错误') })
+          }
+        }, function (err) {
+          setBusy(false)
+          setStatus({ kind: 'error', message: '保存失败：' + String(err && err.message || err) })
+        })
+      }
+      function onReset() {
+        setDraft(null)
+        setStatus(null)
+      }
+
+      var modeOptions = [
+        { value: 'auto', label: '自动分流（推荐）· 评审后按 L0/L1/L2 自动切换模型' },
+        { value: 'advice', label: '仅评审建议 · 只给结论，不切换模型' },
+      ]
+
+      var head = h('div', { key: 'head' },
+        h('h1', { style: S.h1 }, '多Agent协作增强'),
+        h('p', { style: S.lead }, '每个新任务先由评审模型（默认 Pro 级）判断是否需要多 Agent：无需协作时沿用当前模型；简单任务交给工作模型（默认 Flash 级）单干；复杂任务交给编排模型（默认 Pro 级）拆分并分派子 Agent。评审结论始终显示在对话中。')
+      )
+
+      if (!ready) {
+        var msg = snapshot && snapshot.status === 'unavailable'
+          ? '当前无法读取该插件的配置（插件可能未启用或配置服务不可用）。'
+          : '正在加载插件配置…'
+        return h('div', { style: S.page }, head, h('div', { style: S.card }, h('div', { style: { padding: '16px 0', color: C.secondary, fontSize: 13 } }, msg)))
+      }
+
+      var modelRows = ROLE_DEFS.map(function (r, idx) {
+        return h(Row, {
+          key: r.key,
+          title: r.label,
+          desc: r.desc,
+          first: idx === 0,
+          control: h(ModelSelect, {
+            value: current[r.key],
+            disabled: disabled,
+            catalog: cat,
+            ariaLabel: r.label,
+            onChange: function (v) { update({ [r.key]: v }) },
+          }),
+        })
+      })
+
+      var catalogHint
+      if (cat.status === 'loading') catalogHint = '正在加载可用模型列表…'
+      else if (cat.status === 'error') catalogHint = '模型目录加载失败（' + cat.error + '）。仍可保留「自动识别」，或稍后重新打开此页面重试。'
+      else catalogHint = '可选模型 ' + flattenModels(cat.groups).length + ' 个；「自动识别」会按能力自动挑 Pro 级（评审/编排）与 Flash 级（工作）模型。'
+
+      var cardBasics = h('div', { key: 'basics', style: S.card },
+        h(Row, {
+          title: '启用多Agent协作增强',
+          desc: '关闭后插件完全透明放行：不评审、不切换模型、不注入任何内容。',
+          first: true,
+          control: h('input', { type: 'checkbox', checked: !!current.enabled, disabled: disabled, onChange: toggle('enabled'), style: Object.assign({}, S.check, { display: 'block', marginLeft: 'auto' }), 'aria-label': '启用多Agent协作增强' }),
+        }),
+        h(Row, {
+          title: '工作模式',
+          desc: '自动模式会实际切换模型并自动编排；仅建议模式只输出评审结论，不改变当前模型，也不注入执行指令。',
+          control: h('select', {
+            value: current.mode,
+            disabled: disabled,
+            onChange: function (e) { update({ mode: e.target.value }) },
+            style: S.select,
+            'aria-label': '工作模式',
+          }, modeOptions.map(function (o) { return h('option', { key: o.value, value: o.value }, o.label) })),
+        })
+      )
+
+      var cardModels = h('div', { key: 'models', style: S.card },
+        h('div', { style: S.cardTitle }, '模型分工'),
+        modelRows,
+        h('div', { style: S.hint }, catalogHint)
+      )
+
+      var cardBehavior = h('div', { key: 'behavior', style: S.card },
+        h('div', { style: S.cardTitle }, '行为选项'),
+        h(Row, {
+          title: '对话中显示完整评审结论',
+          desc: '开启时在结论里附上评审给出的分工建议（L2）；关闭时只显示等级与理由，减少对话噪音。',
+          first: true,
+          control: h('input', { type: 'checkbox', checked: !!current.verbose, disabled: disabled, onChange: toggle('verbose'), style: Object.assign({}, S.check, { display: 'block', marginLeft: 'auto' }), 'aria-label': '对话中显示完整评审结论' }),
+        }),
+        h(Row, {
+          title: '自动写共享进度文件',
+          desc: '开启时自动把子 Agent 的启动 / 结束与结果摘要追加到共享进度文件，便于主编排者与子 Agent 共享进度；不改变子 Agent 的提示词。',
+          control: h('input', { type: 'checkbox', checked: !!current.autoLog, disabled: disabled, onChange: toggle('autoLog'), style: Object.assign({}, S.check, { display: 'block', marginLeft: 'auto' }), 'aria-label': '自动写共享进度文件' }),
+        }),
+        h(Row, {
+          title: '最大并行子 Agent 数',
+          desc: '写入 L2 编排指令中的并行上限（1~12）。',
+          control: h('input', { type: 'number', min: 1, max: 12, step: 1, value: current.maxSubagents, disabled: disabled, onChange: num('maxSubagents'), style: S.input, 'aria-label': '最大并行子 Agent 数' }),
+        }),
+        h(Row, {
+          title: '评审超时（毫秒）',
+          desc: '评审调用超过该时间即视为失败并保守放行（沿用当前模型），范围 2000~120000。',
+          control: h('input', { type: 'number', min: 2000, max: 120000, step: 1000, value: current.reviewTimeoutMs, disabled: disabled, onChange: num('reviewTimeoutMs'), style: S.input, 'aria-label': '评审超时（毫秒）' }),
+        }),
+        h(Row, {
+          title: '最小评审字数',
+          desc: '用户消息（去除空白后）短于该长度时跳过评审直接放行，范围 0~500。',
+          control: h('input', { type: 'number', min: 0, max: 500, step: 1, value: current.minReviewChars, disabled: disabled, onChange: num('minReviewChars'), style: S.input, 'aria-label': '最小评审字数' }),
+        }),
+        h(Row, {
+          title: '共享进度文件路径',
+          desc: '相对工作目录的路径（或绝对路径）。L2 任务开始时插件会初始化它，并指示各 Agent 用它共享进度与产物索引。',
+          control: h('input', { type: 'text', value: current.progressFile, disabled: disabled, onChange: function (e) { update({ progressFile: e.target.value }) }, style: S.input, spellCheck: false, 'aria-label': '共享进度文件路径' }),
+        })
+      )
+
+      var details = h('div', { key: 'more' },
+        h('div', { style: S.actions },
+          h('button', { type: 'button', style: S.btnGhost, onClick: function () { setShowMore(!showMore) } }, showMore ? '收起高级选项' : '展开高级选项（跳过评审规则）')
+        ),
+        showMore ? h('div', { style: Object.assign({}, S.card, { marginTop: 10 }) },
+          h(Row, {
+            title: '跳过评审的文本规则（每行一条正则）',
+            desc: '命中任意一条正则的用户消息不调用评审器，直接由当前模型处理，例如 hi / 谢谢 / 继续。留空 = 不使用自定义规则。注意：若清空并保存，Host 端会使用其默认跳过规则；如需完全禁用跳过，可填写一个不可能匹配的正则如 (?!) 。',
+            first: true,
+            control: h('div', { style: { width: 360 } }, h('textarea', {
+              value: current.skipPatterns,
+              disabled: disabled,
+              onChange: function (e) { update({ skipPatterns: e.target.value }) },
+              style: S.textarea,
+              spellCheck: false,
+              'aria-label': '跳过评审的文本规则',
+            })),
+          })
+        ) : null
+      )
+
+      var statusNode = null
+      if (status) {
+        statusNode = h('div', { role: 'status', style: status.kind === 'error' ? S.err : (status.kind === 'ok' ? S.ok : S.hint) }, status.message)
+      }
+
+      var actions = h('div', { key: 'actions' },
+        h('div', { style: S.actions },
+          h('button', {
+            type: 'button',
+            disabled: disabled || dirtyCount === 0,
+            onClick: onSave,
+            style: (disabled || dirtyCount === 0) ? Object.assign({}, S.btnPrimary, S.btnDisabled) : S.btnPrimary,
+          }, busy ? '保存中…' : (dirtyCount > 0 ? '保存设置（' + dirtyCount + ' 项修改）' : '保存设置')),
+          h('button', {
+            type: 'button',
+            disabled: disabled || !draft,
+            onClick: onReset,
+            style: (disabled || !draft) ? Object.assign({}, S.btnGhost, S.btnDisabled) : S.btnGhost,
+          }, '重置未保存的修改'),
+          !writable ? h('span', { style: S.hint }, '当前配置为只读，无法修改。') : null
+        ),
+        statusNode
+      )
+
+      return h('div', { style: S.page }, head, cardBasics, cardModels, cardBehavior, details, actions)
+    }
+
+    // ───────────── 侧边栏：多Agent分工面板 ─────────────
+    // 兼容两种服务挂载方式：ctx.remote.workspaceFiles 或 ctx['remote.workspaceFiles']
+    function resolveFilesApi(pluginCtx) {
+      if (!pluginCtx) return null
+      var remote = null
+      try { remote = pluginCtx.remote } catch (e) { remote = null }
+      if (remote && remote.workspaceFiles && typeof remote.workspaceFiles.read === 'function') return remote.workspaceFiles
+      var dotted = null
+      try { dotted = pluginCtx['remote.workspaceFiles'] } catch (e) { dotted = null }
+      if (dotted && typeof dotted.read === 'function') return dotted
+      return null
+    }
+
+    function parseTableLine(line) {
+      var s = String(line || '').trim()
+      if (!s || s.charAt(0) !== '|') return null
+      var body = s.replace(/^\|/, '').replace(/\|$/, '')
+      var parts = body.split('|')
+      var cells = []
+      for (var i = 0; i < parts.length; i++) cells.push(parts[i].trim())
+      var isSep = true
+      for (var j = 0; j < cells.length; j++) {
+        if (!/^:?-{1,}:?$/.test(cells[j].replace(/\s+/g, ''))) { isSep = false; break }
+      }
+      return { cells: cells, separator: isSep }
+    }
+
+    // 解析一段 markdown 里的第一张表：跳过表头（后随分隔行）与分隔行，返回数据行数组。
+    function parseTableRows(lines) {
+      var raw = []
+      for (var i = 0; i < lines.length; i++) {
+        var p = parseTableLine(lines[i])
+        if (!p) { if (raw.length) break; else continue }
+        raw.push(p)
+      }
+      var rows = []
+      for (var k = 0; k < raw.length; k++) {
+        if (raw[k].separator) continue
+        var next = raw[k + 1]
+        if (next && next.separator) continue
+        rows.push(raw[k].cells)
+      }
+      return rows
+    }
+
+    // 解析共享进度文件（Host 端 ensureProgressFile 生成的结构；Agent 追加的内容容错处理）。
+    function parseProgress(text) {
+      var src = String(text == null ? '' : text).replace(/\r\n?/g, '\n')
+      var lines = src.split('\n')
+      var meta = {}
+      var buckets = { plan: [], artifacts: [], progress: [], other: [] }
+      var current = 'meta'
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i]
+        var hm = /^\s{0,3}##\s+(.+?)\s*$/.exec(line)
+        if (hm) {
+          var title = hm[1]
+          if (title.indexOf('分工') >= 0) current = 'plan'
+          else if (title.indexOf('产物') >= 0) current = 'artifacts'
+          else if (title.indexOf('进度') >= 0) current = 'progress'
+          else current = 'other'
+          continue
+        }
+        if (current === 'meta') {
+          var mm = /^\s*[-*]\s*([^：:]+)[：:]\s*(.*)$/.exec(line)
+          if (mm) meta[mm[1].trim()] = mm[2].trim()
+        } else {
+          buckets[current].push(line)
+        }
+      }
+      var plan = parseTableRows(buckets.plan).map(function (cells) {
+        return { index: cells[0] || '', role: cells[1] || '', task: cells[2] || '', status: cells[3] || '' }
+      }).filter(function (row) { return row.role || row.task })
+      var artifacts = parseTableRows(buckets.artifacts).map(function (cells) {
+        return { name: cells[0] || '', path: cells[1] || '', role: cells[2] || '', status: cells[3] || '' }
+      }).filter(function (row) {
+        if (!row.name && !row.path) return false
+        if (/待主\s*Agent|待补充|待填写/.test(row.name) && !row.path) return false
+        return true
+      })
+      var progress = buckets.progress.join('\n').replace(/^\s+|\s+$/g, '')
+      return { meta: meta, plan: plan, artifacts: artifacts, progress: progress }
+    }
+
+    // 把当前会话及其后代子 Agent 拍平成列表（广度/深度优先，防环，最多 4 层）。
+    function flattenSubagents(sessionsState, rootId) {
+      var out = []
+      if (!sessionsState || !rootId) return out
+      var byId = sessionsState.byId || {}
+      var projs = sessionsState.projectionsBySession || {}
+      var seen = {}
+      seen[rootId] = true
+      function catalogOf(id) {
+        var p = projs[id]
+        var v = p && p.values
+        if (!v && byId[id] && byId[id].projectionValues) v = byId[id].projectionValues
+        var list = v && v.subagentCatalog
+        return Array.isArray(list) ? list : []
+      }
+      function walk(parentId, depth) {
+        var list = catalogOf(parentId)
+        for (var i = 0; i < list.length; i++) {
+          var e = list[i]
+          if (!e || !e.id || seen[e.id]) continue
+          seen[e.id] = true
+          var s = byId[e.id]
+          var external = e.mode === 'external'
+          var running = !external && !!(s && s.running === true)
+          out.push({
+            id: e.id,
+            label: e.label || e.name || '',
+            mode: e.mode || '',
+            depth: depth,
+            running: running,
+            external: external,
+            known: !!s,
+            createdAt: e.createdAt || 0,
+          })
+          if (!external && depth < 4) walk(e.id, depth + 1)
+        }
+      }
+      walk(rootId, 0)
+      return out
+    }
+
+    function describeMode(mode) {
+      if (mode === 'one-shot') return '一次性'
+      if (mode === 'continuable') return '可续聊'
+      if (mode === 'external') return '外部'
+      return String(mode || '子Agent')
+    }
+
+    function subStatusOf(sub) {
+      if (sub.external) return { text: '外部', tone: 'neutral' }
+      if (sub.running) return { text: '运行中', tone: 'brand' }
+      if (!sub.known) return { text: '等待启动', tone: 'neutral' }
+      return { text: '已结束 / 空闲', tone: 'neutral' }
+    }
+
+    function toneOfStatus(raw) {
+      var s = String(raw || '')
+      if (/待开始|待定|未开始|等待|pending|todo/i.test(s)) return 'neutral'
+      if (/阻塞|失败|取消|错误|blocked|fail|error|❌/i.test(s)) return 'danger'
+      if (/完成|已验收|通过|成功|done|success|✅/i.test(s)) return 'success'
+      if (/进行|运行|启动|处理中|running|active|🔄/i.test(s)) return 'brand'
+      return 'neutral'
+    }
+
+    function toneColor(tone) {
+      if (tone === 'success') return C.success
+      if (tone === 'danger') return C.danger
+      if (tone === 'brand') return C.brand
+      return C.secondary
+    }
+
+    function fmtClock(ts) {
+      if (!ts) return ''
+      try {
+        var d = new Date(ts)
+        if (isNaN(d.getTime())) return ''
+        function pad(n) { return (n < 10 ? '0' : '') + n }
+        return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds())
+      } catch (e) { return '' }
+    }
+
+    function shortLabel(text, max) {
+      var s = String(text == null ? '' : text)
+      if (s.length <= max) return s
+      return s.slice(0, max - 1) + '…'
+    }
+
+    // 面板样式
+    var B = {
+      root: { display: 'flex', flexDirection: 'column', gap: 12, padding: '12px 12px 28px', color: C.label, fontSize: 13, lineHeight: '19px', boxSizing: 'border-box', height: '100%', overflowY: 'auto' },
+      head: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+      title: { margin: 0, fontSize: 16, fontWeight: 650, lineHeight: '24px' },
+      sub: { color: C.secondary, fontSize: 11.5, lineHeight: '17px', wordBreak: 'break-word' },
+      card: { border: '1px solid ' + C.border, borderRadius: C.radius, background: C.bg, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 },
+      cardTitle: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12, fontWeight: 600, color: C.secondary, letterSpacing: 0.2 },
+      empty: { color: C.secondary, fontSize: 12, lineHeight: '18px', padding: '2px 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
+      planRow: { borderTop: '1px solid ' + C.border, paddingTop: 7, display: 'flex', alignItems: 'flex-start', gap: 7 },
+      index: { flex: '0 0 auto', minWidth: 18, height: 18, lineHeight: '18px', textAlign: 'center', borderRadius: 5, background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16))', fontSize: 11, color: C.secondary },
+      planMain: { flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 },
+      roleLine: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
+      role: { fontWeight: 600, fontSize: 12.5 },
+      task: { fontSize: 12.5, lineHeight: '18.5px', whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: C.label },
+      item: { borderTop: '1px solid ' + C.border, paddingTop: 7, display: 'flex', flexDirection: 'column', gap: 3 },
+      mono: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 11.5, lineHeight: '18px', wordBreak: 'break-all' },
+      pre: { margin: 0, maxHeight: 240, overflowY: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 11.5, lineHeight: '18px', color: C.label, background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08))', borderRadius: 8, padding: '8px 9px' },
+      btn: { padding: '3px 10px', borderRadius: 7, border: '1px solid ' + C.borderStrong, background: 'transparent', color: C.label, fontSize: 11.5, lineHeight: '18px', cursor: 'pointer', flex: '0 0 auto' },
+      warn: { color: C.danger, fontSize: 11.5, lineHeight: '17px', wordBreak: 'break-word' },
+      metaRow: { display: 'flex', flexWrap: 'wrap', gap: '2px 12px', color: C.secondary, fontSize: 11.5, lineHeight: '17px' },
+    }
+
+    function pill(text, tone) {
+      var color = toneColor(tone)
+      return h('span', { style: { display: 'inline-block', padding: '0 7px', borderRadius: 999, fontSize: 10.5, lineHeight: '17px', whiteSpace: 'nowrap', border: '1px solid ' + color, color: color } }, text)
+    }
+
+    function BoardTab(props) {
+      var cfgSnap = (typeof props.useConfigForm === 'function') ? props.useConfigForm(function (v) { return v }) : null
+      var cfgValue = (cfgSnap && cfgSnap.status === 'ready' && cfgSnap.value) ? cfgSnap.value : null
+      var progressFile = (cfgValue && typeof cfgValue.progressFile === 'string' && cfgValue.progressFile.trim()) ? cfgValue.progressFile.trim() : PROGRESS_FALLBACK
+
+      var sessionId = props.sessionId
+      var sessionsState = (typeof props.useSessions === 'function') ? props.useSessions(function (s) { return s }) : null
+      var subagents = flattenSubagents(sessionsState, sessionId)
+      var runningCount = 0
+      for (var r = 0; r < subagents.length; r++) if (subagents[r].running) runningCount++
+
+      var fileState = React.useState({ status: 'loading', text: '', abs: '', version: '', error: '', at: 0, truncated: false })
+      var file = fileState[0]
+      var setFile = fileState[1]
+      var tickState = React.useState(0)
+      var tick = tickState[0]
+      var setTick = tickState[1]
+
+      React.useEffect(function () {
+        var alive = true
+        function load(initial) {
+          var api = resolveFilesApi(props.pluginCtx)
+          if (!api) {
+            if (alive) setFile(function (prev) { return Object.assign({}, prev, { status: 'error', error: '当前客户端未提供文件读取服务（remote.workspaceFiles 不可用）。' }) })
+            return
+          }
+          if (!sessionId) {
+            if (alive) setFile(function (prev) { return Object.assign({}, prev, { status: 'error', error: '未找到当前会话，无法定位工作目录。' }) })
+            return
+          }
+          if (initial && alive) {
+            setFile(function (prev) { return Object.assign({}, prev, { status: prev.text ? prev.status : 'loading', error: '' }) })
+          }
+          var pending
+          try {
+            pending = Promise.resolve(api.read(sessionId, progressFile, { offset: 1, limit: PROGRESS_MAX_LINES }))
+          } catch (err) {
+            if (alive) setFile(function (prev) { return Object.assign({}, prev, { status: 'error', error: String(err && err.message || err) }) })
+            return
+          }
+          pending.then(function (res) {
+            if (!alive) return
+            if (res && res.ok === false) {
+              var e = res.error || {}
+              var code = String(e.code || '')
+              var msg = String(e.message || code || '读取失败')
+              if (/ENOENT|not[\s_-]*found|no such file|不存在/i.test(msg + ' ' + code)) {
+                setFile(function (prev) { return Object.assign({}, prev, { status: 'missing', text: '', abs: '', error: '', at: Date.now(), truncated: false }) })
+              } else {
+                setFile(function (prev) { return Object.assign({}, prev, { status: prev.text ? 'ready' : 'error', error: msg, at: Date.now() }) })
+              }
+              return
+            }
+            var v = (res && res.value) ? res.value : (res || {})
+            setFile({ status: 'ready', text: String(v.text || ''), abs: String(v.absolutePath || ''), version: String(v.version || ''), error: '', at: Date.now(), truncated: v.eof === false })
+          }, function (err) {
+            if (!alive) return
+            setFile(function (prev) { return Object.assign({}, prev, { status: prev.text ? 'ready' : 'error', error: String(err && err.message || err), at: Date.now() }) })
+          })
+        }
+        load(true)
+        var timer = setInterval(function () { load(false) }, PANEL_POLL_MS)
+        return function () { alive = false; clearInterval(timer) }
+      }, [sessionId, progressFile, tick])
+
+      var parsed = parseProgress(file.text)
+
+      var header = h('div', { style: B.head },
+        h('h1', { style: B.title }, '多Agent分工面板'),
+        h('button', { type: 'button', style: B.btn, title: '立即重新读取共享进度文件', onClick: function () { setTick(function (n) { return n + 1 }) } }, '刷新')
+      )
+
+      var sourceInfo = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+        h('div', { style: B.sub }, '共享进度文件：', h('span', { style: B.mono }, progressFile)),
+        (file.abs && file.abs !== progressFile) ? h('div', { style: B.sub }, '实际路径：', h('span', { style: B.mono }, file.abs)) : null,
+        h('div', { style: B.sub },
+          '子 Agent 状态实时来自会话投影；进度文件 ' + Math.round(PANEL_POLL_MS / 1000) + ' 秒自动刷新'
+          + (file.at && (file.status === 'ready' || file.status === 'missing') ? '（上次 ' + fmtClock(file.at) + '）' : '')
+          + (file.truncated ? ' · 仅显示前 ' + PROGRESS_MAX_LINES + ' 行' : '')
+        )
+      )
+
+      var banner = null
+      if (file.status === 'missing') {
+        banner = h('div', { style: Object.assign({}, B.card, { borderStyle: 'dashed' }) },
+          h('div', { style: B.empty }, '尚未生成共享进度文件「' + progressFile + '」。'),
+          h('div', { style: B.empty }, '它在 L2 复杂任务开始时由编排模型自动初始化（或由主 Agent 按需创建）；L0/L1 任务、仅建议模式不会创建它。')
+        )
+      } else if (file.status === 'error' || (file.error && !file.text)) {
+        banner = h('div', { style: Object.assign({}, B.card, { borderColor: C.danger }) },
+          h('div', { style: B.warn }, '读取进度文件失败：' + (file.error || '未知错误')),
+          h('div', { style: B.empty }, '请确认当前会话有可用工作目录，且进度文件位于工作目录内（或为绝对路径）；面板会持续自动重试。')
+        )
+      } else if (file.error && file.text) {
+        banner = h('div', { style: B.warn }, '最近一次刷新失败：' + file.error + '（以下显示的是上一次成功读取的内容）')
+      }
+
+      var metaBits = []
+      var metaModel = parsed.meta['主编排模型']
+      var metaWorker = parsed.meta['建议子 Agent 工作模型']
+      var metaCreated = parsed.meta['创建时间']
+      if (metaModel && metaModel !== '-') metaBits.push('编排模型：' + metaModel)
+      if (metaWorker && metaWorker !== '-') metaBits.push('工作模型：' + metaWorker)
+      if (metaCreated && metaCreated !== '-') metaBits.push('创建：' + metaCreated)
+      var metaSummary = parsed.meta['任务摘要']
+      var metaCard = null
+      if (metaBits.length || (metaSummary && metaSummary !== '（由主 Agent 补充）')) {
+        metaCard = h('div', { style: B.card },
+          metaBits.length ? h('div', { style: B.metaRow }, metaBits.map(function (m, i) { return h('span', { key: 'm' + i }, m) })) : null,
+          metaSummary ? h('div', { style: B.empty }, '任务摘要：' + metaSummary) : null
+        )
+      }
+
+      // 一、分工表
+      var planChildren = [h('div', { key: 'title', style: B.cardTitle },
+        h('span', null, '评审分工表'),
+        h('span', { style: B.sub }, parsed.plan.length ? parsed.plan.length + ' 项' : '')
+      )]
+      if (!parsed.plan.length) {
+        planChildren.push(h('div', { key: 'empty', style: B.empty }, file.status === 'missing'
+          ? '进度文件生成后，主 Agent 写入的分工表会显示在这里。'
+          : '尚无分工记录：主 Agent 可在进度文件的「一、分工表」中补充角色与子任务。'))
+      } else {
+        parsed.plan.forEach(function (row, i) {
+          planChildren.push(h('div', { key: 'p' + i, style: Object.assign({}, B.planRow, i === 0 ? { borderTop: 'none', paddingTop: 0 } : null) },
+            h('span', { style: B.index }, row.index || String(i + 1)),
+            h('div', { style: B.planMain },
+              h('div', { style: B.roleLine },
+                h('span', { style: B.role }, row.role || '未命名角色'),
+                row.status ? pill(row.status, toneOfStatus(row.status)) : null
+              ),
+              row.task ? h('div', { style: B.task }, row.task) : null
+            )
+          ))
+        })
+      }
+      var planCard = h('div', { key: 'plan', style: B.card }, planChildren)
+
+      // 二、子 Agent 实时状态
+      var subChildren = [h('div', { key: 'title', style: B.cardTitle },
+        h('span', null, '子 Agent 实时状态'),
+        h('span', { style: B.sub }, subagents.length ? ('共 ' + subagents.length + ' 个 · ' + runningCount + ' 个运行中') : '')
+      )]
+      if (!subagents.length) {
+        subChildren.push(h('div', { key: 'empty', style: B.empty }, '当前会话还没有子 Agent。L2 任务由编排模型分派 subagent 后，会实时显示在这里。'))
+      } else {
+        subagents.forEach(function (sb, i) {
+          var st = subStatusOf(sb)
+          var name = sb.label ? sb.label : ('子Agent ' + shortLabel(sb.id, 8))
+          subChildren.push(h('div', { key: 's' + i, style: Object.assign({}, B.item, i === 0 ? { borderTop: 'none', paddingTop: 0 } : null, { marginLeft: sb.depth * 14 }), title: String(sb.id) },
+            h('div', { style: B.roleLine },
+              h('span', { style: B.role }, name),
+              pill(st.text, st.tone),
+              h('span', { style: B.sub }, describeMode(sb.mode))
+            ),
+            h('div', { style: B.sub },
+              h('span', { style: Object.assign({}, B.mono, { color: C.secondary }) }, shortLabel(sb.id, 18)),
+              sb.createdAt ? ' · 创建于 ' + fmtClock(sb.createdAt) : ''
+            )
+          ))
+        })
+      }
+      var subCard = h('div', { key: 'sub', style: B.card }, subChildren)
+
+      // 三、产物索引
+      var artChildren = [h('div', { key: 'title', style: B.cardTitle },
+        h('span', null, '产物索引'),
+        h('span', { style: B.sub }, parsed.artifacts.length ? parsed.artifacts.length + ' 个' : '')
+      )]
+      if (!parsed.artifacts.length) {
+        artChildren.push(h('div', { key: 'empty', style: B.empty }, '暂无产物记录。各 Agent 在进度文件的「二、产物索引」中登记产物名称、路径与负责角色后会显示在这里。'))
+      } else {
+        parsed.artifacts.forEach(function (row, i) {
+          artChildren.push(h('div', { key: 'a' + i, style: Object.assign({}, B.item, i === 0 ? { borderTop: 'none', paddingTop: 0 } : null) },
+            h('div', { style: B.roleLine },
+              h('span', { style: B.role }, row.name || '未命名产物'),
+              row.status ? pill(row.status, toneOfStatus(row.status)) : null,
+              row.role ? h('span', { style: B.sub }, row.role) : null
+            ),
+            row.path ? h('div', { style: B.mono }, row.path) : null
+          ))
+        })
+      }
+      var artCard = h('div', { key: 'art', style: B.card }, artChildren)
+
+      // 四、进度区
+      var progressCard = h('div', { key: 'progress', style: B.card },
+        h('div', { style: B.cardTitle },
+          h('span', null, '进度区（追加记录）'),
+          h('span', { style: B.sub }, parsed.progress ? '' : '空')
+        ),
+        parsed.progress
+          ? h('pre', { style: B.pre }, parsed.progress)
+          : h('div', { style: B.empty }, '暂无进度记录。主 Agent 与子 Agent 的里程碑更新、以及 subagent 的启动/结束日志会追加在这里。')
+      )
+
+      var loadingNode = (file.status === 'loading' && !file.text) ? h('div', { style: B.empty }, '正在读取共享进度文件…') : null
+
+      return h('div', { style: B.root },
+        header,
+        sourceInfo,
+        banner,
+        metaCard,
+        loadingNode,
+        planCard,
+        subCard,
+        artCard,
+        progressCard
+      )
+    }
+
+    // ───────────── 插件入口 ─────────────
+    function apply(ctx) {
+      var form = ctx.configForms.get(NS)
+
+      function saveChanges(patch) {
+        var keys = Object.keys(patch || {})
+        var saved = 0
+        var chain = Promise.resolve(true)
+        keys.forEach(function (key) {
+          chain = chain.then(function () {
+            return Promise.resolve(form.set(key, patch[key])).then(function (res) {
+              if (res === false) {
+                var e = new Error('字段 ' + key + ' 未被接受（可能配置为只读或校验未通过）')
+                e.field = key
+                e.saved = saved
+                throw e
+              }
+              saved += 1
+            })
+          })
+        })
+        return chain.then(function () { return { ok: true } }, function (err) {
+          var msg = String(err && err.message || err)
+          if (err && typeof err.field === 'string') {
+            msg = '已保存 ' + (err.saved || 0) + ' 项；' + msg + '，后续字段未提交，请检查后重试'
+          }
+          return { ok: false, error: msg, saved: (err && err.saved) || 0, field: (err && err.field) || null }
+        })
+      }
+
+      var face = function () {
+        return {
+          hooks: { configForm: form },
+          pluginCtx: ctx,
+          saveChanges: saveChanges,
+        }
+      }
+
+      var boardFace = function () {
+        return {
+          hooks: { configForm: form },
+          pluginCtx: ctx,
+        }
+      }
+
+      // 右侧边栏「多Agent分工面板」：① 注册页签类型（同时决定引导页入口） ② 注册该类型的正文
+      ctx.effect(function () {
+        return ctx.sidebarRightTabs.register({
+          id: TAB_ID,
+          kind: TAB_KIND,
+          priority: 'extension',
+          title: function () { return '多Agent分工面板' },
+          guide: [{
+            id: 'multi-agent-board',
+            order: 40,
+            title: function () { return '多Agent分工面板' },
+            description: function () { return '查看评审分工表、子 Agent 实时状态与共享进度' },
+          }],
+        })
+      })
+
+      ctx.effect(function () {
+        return ctx.slots.inject('sidebar.right.pane.tab', function () {
+          return ctx.slots.register({
+            name: 'sidebar.right.pane.tab',
+            key: TAB_ID,
+            inject: boardFace,
+          }, BoardTab)
+        })
+      })
+
+      ctx.effect(function () {
+        return ctx.configForms.whileServed([NS], function () {
+          return ctx.slots.inject('settings.section', function () {
+            return ctx.slots.register({
+              name: 'settings.section',
+              id: 'dsh-Better-Agents-Collaboration',
+              order: 90,
+              label: function () { return '多Agent协作增强' },
+              inject: face,
+            }, SettingsSection)
+          })
+        })
+      })
+    }
+
+    exports.inject = inject
+    exports.apply = apply
+    // 仅用于离线自测（不参与运行时行为）
+    exports.__test = {
+      parseProgress: parseProgress,
+      parseTableRows: parseTableRows,
+      parseTableLine: parseTableLine,
+      flattenSubagents: flattenSubagents,
+      toneOfStatus: toneOfStatus,
+      describeMode: describeMode,
+      subStatusOf: subStatusOf,
+      BoardTab: BoardTab,
+      SettingsSection: SettingsSection,
+      resolveFilesApi: resolveFilesApi,
+      constants: { TAB_ID: TAB_ID, TAB_KIND: TAB_KIND, PROGRESS_FALLBACK: PROGRESS_FALLBACK, PROGRESS_MAX_LINES: PROGRESS_MAX_LINES, PANEL_POLL_MS: PANEL_POLL_MS },
+    }
+    return module.exports
+  },
+})

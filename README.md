@@ -1,0 +1,203 @@
+# 多Agent协作增强 · dsh-Better-Agents-Collaboration
+
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+![DeepSeek Harness](https://img.shields.io/badge/DeepSeek%20Harness-0.3.0--rc.2-1f6feb)
+![Version](https://img.shields.io/badge/version-v1.0.0-success)
+[![GitHub](https://img.shields.io/badge/GitHub-Longqi789%2Fdsh--Better--Agents--Collaboration-181717?logo=github)](https://github.com/Longqi789/dsh-Better-Agents-Collaboration)
+
+> 让 DeepSeek Harness Desktop 的多 Agent 协作从「不主动、不明显」变成「每个任务先评审、该出手时就出手」。
+
+**English overview** — A plugin for DeepSeek Harness Desktop that reviews every new user task with a Pro-tier model, routes it across three tiers (L0: keep the current model / L1: switch to a worker model such as Flash and solve solo / L2: switch to an orchestrator model and dispatch subagents with a shared progress file), and shows the routing verdict as a notice right inside the conversation. Three role models are configurable from a dedicated Settings page, and a right-sidebar **Multi-Agent Board** shows the plan, live subagent statuses, the artifact index and the shared progress log.
+
+---
+
+## 为什么需要它
+
+DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时使用、用哪个模型、怎么分工，默认既不主动也不显眼。本插件把它做成一条自动链路：
+
+1. **省 Token**：琐碎任务直接放行，简单任务切 Flash 级模型单干，复杂任务由 Pro 级模型编排、子 Agent 执行；
+2. **主动协作**：每个新任务开始时先评审，评审结论（需不需要多 Agent、理由、分工建议、实际使用模型）直接显示在对话里，透明可控；
+3. **分工可配**：评审 / 编排 / 工作三档角色模型都可以在设置页下拉选择，也可以留空让插件从 DSH 实时模型目录自动识别。
+
+## 路由一览
+
+| 等级 | 含义 | 执行模型 | 插件做什么 |
+|---|---|---|---|
+| **L0** | 不需要多 Agent | 你当前设置的模型（不切换） | 只追加一条路由结论 notice，原样继续 |
+| **L1** | 简单任务，单模型可完成 | 工作模型（默认自动识别 Flash 级） | 切换到工作模型，注入「直接完成、不要调用 subagent」的执行指令 |
+| **L2** | 复杂任务，需要分工/并行 | 编排模型（默认自动识别 Pro 级） | 切换到编排模型，注入分工建议与编排指令，初始化共享进度文件，由主 Agent 用 `subagent` 分派子任务（提示子 Agent 使用工作模型） |
+
+特殊模式与兜底：
+
+- **`mode=advice`（仅建议）**：只给出评审建议与推荐模型，不切换模型、不注入执行指令。
+- **fail-open**：评审超时、抛错、输出无法解析或评审模型未返回正文时，不阻塞任务，沿用当前模型继续执行，并在对话中显示【评审未完成】及原因。
+- **跳过**：短于 `minReviewChars` 的消息、命中 `skipPatterns` 正则的消息（默认包含常见寒暄）、由子 Agent 发起的轮次不会触发评审。
+
+## 功能特性
+
+- **每个新任务主动评审**：监听 `agent/pre-step`（waterfall），仅对 `step=1` 的新用户输入生效，不干扰工具调用续步。
+- **三档模型自动分流**：L0 / L1 / L2 规则写在评审系统提示与路由逻辑中。
+- **设置页可配置**：`设置 → 多Agent协作增强`，15 个配置字段全部热更新，保存即生效。
+- **对话内路由结论**：等级、理由、实际执行模型、L2 分工建议、共享进度文件路径均对用户可见。
+- **共享进度**：L2 任务在会话工作目录下创建 `progressFile`（默认 `.agent-team/PROGRESS.md`），含分工表、产物索引、进度区；`autoLog=true` 时自动记录每个子 Agent 的启动、结束状态与最后摘要。
+- **右侧边栏分工面板**：右侧边栏引导页新增「多Agent分工面板」入口，集中展示评审分工表、子 Agent 实时状态（运行中 / 等待启动 / 已结束）、产物索引与进度区；每 4 秒自动刷新，支持手动刷新、嵌套子 Agent 与空态提示。
+- **中英文元数据与图标**：`locale/zh.json`、`locale/en.json`、`icon.svg`。
+
+## 环境要求与兼容性
+
+| 项目 | 要求 |
+|---|---|
+| 宿主 | DeepSeek Harness Desktop `0.3.0-rc.2`（本版本实测环境） |
+| 运行环境 | Electron 44 桌面端；已在 Windows 上安装验证 |
+| 依赖安装 | Node.js ≥ 18 与 pnpm（或使用 DSH 自带的 Node / pnpm 运行时） |
+| 模型 | 评审/编排建议使用 Pro 级（或同档推理模型）；工作模型建议 Flash 级；也可手动指定任意已配置的 provider/model |
+
+> 本插件依赖 DSH 的插件 Host API、`agent/pre-step` / `subagent/*` 事件与浏览器端 `settings.section` 插槽。DSH 处于快速迭代期，其他版本的兼容性未经实测，欢迎反馈问题。
+
+## 安装与启用
+
+1. **获取源码并进入仓库目录**
+
+   ```powershell
+   git clone https://github.com/Longqi789/dsh-Better-Agents-Collaboration.git
+   cd dsh-Better-Agents-Collaboration
+   # 或直接下载 ZIP 并解压
+   ```
+
+2. **安装依赖**（Host 半侧使用 `@deepseek-ai/schemastery` 定义可热更新的配置）
+
+   ```powershell
+   pnpm install
+   ```
+
+3. **在 DSH Desktop 中安装并启用插件**
+   - 通过插件管理界面选择本地插件目录 / 目录型 bundle 进行安装并启用；
+   - 或在 DSH 0.3.0-rc.2 中调用插件管理工具：
+
+     ```text
+     plugin_manager({ action: "install_bundle", target: "<本仓库目录的绝对路径>" })
+     plugin_manager({ action: "set_plugin", target: "include:dsh-Better-Agents-Collaboration", enabled: true })
+     ```
+
+   - 安装后确认条目为已启用（`enabled: true`，`fiberPhase: "active"`）。
+
+4. **打开设置页**：`设置 → 多Agent协作增强`，按需调整（推荐先保持三档模型为「自动识别」）。
+
+5. **打开分工面板**：在右侧边栏点击顶部的标签引导/新建标签按钮，选择「多Agent分工面板」。没有子 Agent 或尚未生成进度文件时，面板会给出对应空态说明。
+
+6. **发送一条新消息**：插件会在新任务开始时评审并在对话中显示结论。
+
+### 修改源码后重载
+
+- Host 端代码（`index.mjs`）与浏览器端代码（`client.js`）在插件重新加载后生效：在插件管理中对条目重新启用，或重启 DSH Desktop。
+- 仅修改 `client.js` 时，普通 Web 构建环境可能由 HMR 接收端免刷新更新；桌面端最稳妥的方式仍是重载插件。
+
+### 常见问题排查
+
+| 现象 | 处理 |
+|---|---|
+| 启用时报 `ERR_MODULE_NOT_FOUND: Cannot find package '@deepseek-ai/schemastery'` | 说明依赖未安装：在仓库目录执行 `pnpm install`，然后重新启用插件 |
+| `set_plugin` 提示 `unknown-plugin` | `target` 需使用精确条目 id `include:dsh-Better-Agents-Collaboration`，而不是包名 |
+| 已安装后再次 `install_bundle` 返回 `already-installed` | 属正常；要重载请用 `set_plugin` 并 `enabled: true` |
+| 对话里出现【评审未完成 · 原因：评审模型未返回文本】 | 评审模型（多为推理模型）思考耗尽输出预算或超时；已默认 `maxTokens=4096`、45000ms。可在设置页调高「评审超时」，或手动固定一个响应更快的评审模型；任务本身不受影响（fail-open） |
+| 设置页没有出现「多Agent协作增强」 | 先确认插件条目 `active`，然后重载插件或重启 DSH Desktop；仍异常请附 DSH 版本与日志反馈 |
+| 想临时关闭 | 设置页关闭「启用」总开关，或在插件管理中禁用该条目；关闭后插件完全透明放行 |
+
+## 快速上手
+
+1. 启用插件并保持默认配置，发送一个普通任务（例如「你好」会被跳过；试试「帮我调研三个开源方案并对比，最后写一份报告」）。
+2. 观察对话中出现的插件 notice：
+   - `L0`：不需要多 Agent，沿用当前模型；
+   - `L1`：切换到工作模型单干；
+   - `L2`：切换到编排模型并分派子 Agent，同时提示共享进度文件。
+3. 打开工作目录下的 `.agent-team/PROGRESS.md` 查看分工表、产物索引与子 Agent 自动记录。
+4. 打开右侧边栏 →「多Agent分工面板」：查看解析后的分工表、子 Agent 实时状态（每 4 秒刷新，也可手动刷新）与产物索引；进度区展示原始追加记录。
+5. 如需固定模型：进入 `设置 → 多Agent协作增强`，为评审 / 编排 / 工作分别选择 provider 与模型后保存。
+
+> 说明：`model.select` 是 DSH 的会话级持久选择（原生 `model/selection` 事件），会显示 DSH 自带的 `[model changed: ...]` 提示；后续轮次沿用该选择，直到你手动换模型或下一次路由再次切换。
+
+## 配置项
+
+所有字段均在 Host 侧通过 `@deepseek-ai/schemastery` 的 `.volatile()` 声明为可热更新配置，可在设置页即时修改。
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 总开关；关闭后完全透明放行 |
+| `mode` | `'auto'` | `auto` 自动分流并切换；`advice` 仅评审建议（不切换、不注入执行指令） |
+| `reviewProvider` / `reviewModel` | `''` | 评审模型；两者都非空才生效，否则按规则自动识别 Pro 级 |
+| `orchestratorProvider` / `orchestratorModel` | `''` | L2 编排模型；两者都非空才生效，否则自动识别 Pro 级 |
+| `workerProvider` / `workerModel` | `''` | L1 执行模型与 L2 子 Agent 建议模型；两者都非空才生效，否则自动识别 Flash 级 |
+| `verbose` | `true` | 对话结论中是否附上 L2 的完整分工建议 |
+| `autoLog` | `true` | 是否把子 Agent 生命周期自动追加到共享进度文件 |
+| `maxSubagents` | `4` | 写入 L2 编排指令的并行子 Agent 上限（1~12 的整数） |
+| `reviewTimeoutMs` | `45000` | 评审超时（毫秒，2000~120000）；超时视为失败并 fail-open |
+| `minReviewChars` | `4` | 去除首尾空白后短于该长度的消息跳过评审（0~500） |
+| `progressFile` | `'.agent-team/PROGRESS.md'` | 共享进度文件路径（相对会话工作目录或绝对路径） |
+| `skipPatterns` | 内置寒暄正则 | 每行一条 / `\|\|` 分隔的正则，命中即跳过评审；写 `(?!)` 可禁用跳过（清空保存则恢复默认） |
+
+### 自动识别模型的规则
+
+- 从 `ctx.llm.listProviders()` 与 `ctx.llm.listModels(provider)` 实时读取模型目录（缓存 60 秒）。
+- **评审 / 编排**：优先 `deepseek-v4-pro`（得分最高），其次名称含 `pro`、`opus`、`reasoner`、`thinking`、`max` 等；含 `flash` / `mini` / `small` / `lite` / `haiku` / `nano` / `tiny` 的模型会被降权。
+- **工作**：优先名称含 `flash`，其次 `mini` / `small` / `lite` / `haiku` / `air` / `nano`；含 `pro` / `opus` / `max` / `reasoner` / `thinking` 的被降权。
+- 显式配置优先于自动识别；目录为空或未命中时回退到当前会话模型。
+
+## 工作方式（简版）
+
+```
+新用户消息 → agent/pre-step (step=1)
+   ├─ 跳过规则命中 / enabled=false / 子 Agent 会话 → 直接放行
+   ├─ 调用评审模型（独立 ctx.llm.stream，不写入会话历史）→ 解析 JSON {level, reason, plan}
+   ├─ L0 / advice / 评审失败 → 追加 notice（+ advice 建议）→ 当前模型继续
+   ├─ L1 / L2 且目标角色模型 == 当前模型 → 直接追加 notice + 执行/编排指令 → 继续
+   └─ L1 / L2 且目标角色模型 != 当前模型
+         → 同步返回 reject（本轮不产生模型请求、不写入用户消息）
+         → 等待 idle → model.select(目标模型) → 用新 id 重投同一条用户消息
+         → 新 turn step=1：按重投 id 命中 → enter，追加 notice + 执行/编排指令
+                → 本轮由目标模型执行；L2 同时初始化共享进度文件
+```
+
+- 评审与切换的依据、内核源码行号、边界情况与自测细节见 [docs/DETAIL.md](docs/DETAIL.md)。
+- `pre-step` 中 `modelSelection` 在本轮进入 waterfall 前已捕获，因此切模型必须「reject + 重投」；被 reject 的 claimed 消息不会自动回滚，插件通过保留 `content` 与 `source`、仅生成新 `id` 的重投消息来保证不丢输入。
+- 进度文件与子 Agent 日志均使用 `node:fs` 同步追加，所有失败都被捕获，不影响主流程。
+- 插件只读取与写入会话工作目录下的进度文件；不发起额外网络请求、不收集遥测。评审调用复用 DSH 已配置的模型渠道（`ctx.llm.stream`）。
+
+## 仓库结构
+
+| 路径 | 作用 |
+|---|---|
+| `index.mjs` | Host 半侧（纯 ESM）：`Config`、评审调用、路由决策、重投调度、模型解析、进度文件、subagent 日志 |
+| `client.js` | 浏览器半侧：`window.__ModuleLoader__.load` lazy-CJS 工厂，注册 `settings.section` 设置页与右侧边栏「多Agent分工面板」（仅依赖 `react`） |
+| `package.json` / `pnpm-lock.yaml` | 包清单与依赖锁定（`@deepseek-ai/schemastery`） |
+| `cordis.patch.yml` | bundle 声明：`insert` 一行 `dsh-Better-Agents-Collaboration` |
+| `icon.svg` | 插件图标（中心编排节点 + 三个子节点） |
+| `locale/zh.json` / `locale/en.json` | 插件详情元数据（标题 / 描述 / 详情） |
+| `docs/DETAIL.md` | 技术细节：内核依据、时序、配置解析、自测与限制 |
+| `docs/开发计划-v1.md` | 开发计划（历史决策记录） |
+| `CHANGELOG.md` | 版本变更记录 |
+| `LICENSE` | MIT 许可证 |
+| `README.md` | 本文件 |
+
+## 已知限制
+
+- **子 Agent 的模型指定**：DSH 的 `subagent` 工具是否接受 `model` / `provider` 入参取决于当前安装版本。插件在 L2 编排指令中明确要求主 Agent「若 subagent 支持指定 model/provider，则统一使用工作模型 provider/model」，并写入实际角色模型供其传递；不支持时由 DSH 自身的 subagent 默认模型决定。
+- **L1 / L2 判定质量**依赖评审模型的输出稳定性；解析器容忍 ```json 代码块与前后解释文字，并对 `"level":"L1"` 做兜底正则；仍失败则 fail-open 并提示。
+- **评审是独立模型调用**：默认 `maxTokens: 4096`、超时 45000ms，不写入会话历史，只把结论以 notice 追加到当前 turn。推理模型的思考过程会占用输出预算，若所选模型思考链很长，可能仍出现「评审未完成」，可调高超时或改选评审模型。
+- **切模型只在目标角色模型与当前会话模型不同时发生**，且选择是会话级持久的（见「快速上手」说明）。
+- **侧边栏分工面板的数据来源**：分工表 / 产物索引 / 进度区来自当前会话工作目录下的 `progressFile`（最多显示前 400 行，每 4 秒轮询一次，可点「刷新」）；子 Agent 实时状态来自浏览器端 `useSessions` 中的 `subagentCatalog` 投影与会话运行状态。面板按 Markdown 标题关键词与表格解析进度文件，手工改写成非标准格式的内容可能只显示在进度区。
+- **界面与端到端验证程度**：Host 条目已在 DSH Desktop 0.3.0-rc.2 激活；真实会话已完成 **L2**（评审 → 从 Flash 切换到 Pro → 注入编排指令 → 初始化进度文件 → 分派 3 个子 Agent → 自动记录 `subagent/start` 与 `subagent/end`）与 **L1**（评审 → 切换到 Flash 单干）的完整模型切换与执行；评审失败时也验证过 fail-open 放行。侧边栏面板正文槽位已通过 DSH 客户端槽位检查确认注册生效（`sidebar.right.pane.tab` 存在键 `dsh-Better-Agents-Collaboration` 的激活条目），但设置页与分工面板在真实浏览器中的视觉渲染与点击保存截图受 CUA 接口超时限制未完成（详见 [docs/DETAIL.md](docs/DETAIL.md) 第 9、10 节）。如果遇到界面或行为异常，请带 DSH 版本与复现步骤反馈。
+- 本插件使用非公开稳定性承诺的 DSH 插件接口（`agent/pre-step` waterfall、`configForms`、`settings.section`、`window.__ModuleLoader__` 等），DSH 升级后可能需要适配。
+
+## 贡献
+
+- 欢迎提交 Issue 反馈兼容性问题、评审提示词改进建议与新功能想法；PR 请保持改动聚焦，并同步更新相关文档。
+- 开发时请保留 `docs/DETAIL.md` 中记录的时序约束：`pre-step` 内 `model.select` 不改变当前轮；reject 后需自行重投原消息。
+- 提交前请确保未包含 `node_modules/`、`.agent-team/`、日志或任何密钥（`.gitignore` 已排除常见项）。
+
+## 许可证
+
+[MIT](LICENSE) © 2026 dsh-Better-Agents-Collaboration contributors
+
+## 版本记录
+
+详见 [CHANGELOG.md](CHANGELOG.md)。当前版本：`v1.0.0`（2026-12-15）。

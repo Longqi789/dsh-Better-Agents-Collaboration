@@ -1,0 +1,9 @@
+# Normalize text files to LF in the repository so contributors on any OS produce clean diffs.
+* text=auto eol=lf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.zip binary

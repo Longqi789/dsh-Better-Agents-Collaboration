@@ -1,0 +1,15 @@
+node_modules/
+*.log
+.DS_Store
+_tmp/
+_test/
+probe-*.txt
+.agent-team/
+_local/
+dist/
+*.tgz
+*.zip
+.env
+.env.*
+Thumbs.db
+*.tmp

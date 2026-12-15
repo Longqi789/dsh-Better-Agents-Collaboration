@@ -1,0 +1,10 @@
+# dsh-Better-Agents-Collaboration bundle 声明：向宿主组合 insert 插件行 dsh-Better-Agents-Collaboration。
+# 可选 config（部署时按需覆盖，默认值见 index.mjs 的 Config 与 README「配置」）：
+#   - id: dsh-Better-Agents-Collaboration
+#     name: dsh-Better-Agents-Collaboration
+#     config:
+#       reviewModel: deepseek-v4-pro
+#       workerModel: deepseek-v4-flash
+- insert:
+    - id: dsh-Better-Agents-Collaboration
+      name: dsh-Better-Agents-Collaboration
