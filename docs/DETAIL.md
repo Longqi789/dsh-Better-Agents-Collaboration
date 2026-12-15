@@ -1,10 +1,10 @@
 # dsh-Better-Agents-Collaboration · 技术细节（DETAIL）
 
-面向维护者：本文档保留 v1.0.0 的历史实现依据、关键时序、实测情况与限制，并记录 v1.1.0 的独立评审结果卡与动态路由上下文。运行环境：DeepSeek Harness Desktop 0.3.0-rc.2（Electron 44），实现核对的内核源码位于安装包 `resources/app.asar/dsh/node_modules/@deepseek-ai/`。
+面向维护者：本文档保留 v1.0.0 的历史实现依据、关键时序、实测情况与限制，并记录 v1.01 的独立评审结果卡与动态路由上下文。运行环境：DeepSeek Harness Desktop 0.3.0-rc.2（Electron 44），实现核对的内核源码位于安装包 `resources/app.asar/dsh/node_modules/@deepseek-ai/`。
 
-**当前实现以 §13 为准。** §1–§4、§6 中关于向对话追加 `role=user` notice/instruction 的描述是 v1.0.0 的历史方案，已被 v1.1.0 的动态运行时上下文与只读结果卡取代。
+**当前实现以 §13 为准。** §1–§4、§6 中关于向对话追加 `role=user` notice/instruction 的描述是 v1.0.0 的历史方案，已被 v1.01 的动态运行时上下文与只读结果卡取代。
 
-## 1. 组成（v1.1.0）
+## 1. 组成（v1.01）
 
 - **Host 半侧 `index.mjs`**（纯 ESM，零构建）：`export const inject = ['agents', 'llm', 'systemPrompt']`、`export const Config = z.object({...})`（`@deepseek-ai/schemastery`，全部 `.volatile()` 热更新字段）、`export function apply(ctx, config)`。监听 `agent/pre-step`（waterfall）、`subagent/start`、`subagent/end`，并通过 `ctx.systemPrompt.context` 发布按会话隔离的动态路由上下文。
 - **浏览器半侧 `client.js`**：`window.__ModuleLoader__.load({ id: 'dsh-Better-Agents-Collaboration', factory(require) { ... } })`，只 `require('react')`。注册只读评审结果卡（`uiConversation.events.register` + `conversation.chat.node` 槽位）、`settings.section` 设置页与右侧边栏分工面板。
@@ -21,7 +21,7 @@
 - `AgentModel`（`dsh-agent/src/model-selection.ts`）：`current()` 同步读；`select({ provider, model, reasoningEffort? })` 同步 `session.append('model/selection', ...)`（约 L113-116）。内置的 `installModelSelection` 会在检测到本轮路由相对上一条 `request/header` 变化时自动插入一条 `[model changed: ...]` notice（约 L160-180）。
 - `Agent` API（`agent.ts` L168-262）：`followup(msg)` = `send(msg, 'next-turn', true)`；`steer` = next-step+wakeup；`inject` = next-step 不唤醒；`whenIdle()` 等待当前 driver `activityDone`；`wakeDriver()` 在 idle 时直接开启新 phase（running）。
 
-### 路由时序（v1.1.0）
+### 路由时序（v1.01）
 
 1. 新的合格人类输入到达 `step=1` 的 `pre-step`。`handlePreStep` 先清除本会话上一任务的动态路由记录，再调用评审模型；`publishRoute(sid, record, instruction)` 把结构化记录与模型专用指令写入 `state.reviews`，由 `ctx.systemPrompt.context({ name: ROUTE_CONTEXT_NAME, order: 130, interpolate: false })` 按会话返回。此时不向 `base.messages` 追加任何结论或指令。
 2. L0、advice、评审失败、无可用目标模型，或 L1/L2 的目标模型与当前模型相同：直接沿用 `base` 的 `enter`。loop 随后刷新上下文，在**同一步**生成含路由段落的 `runtime-context` snapshot，模型与 Client 都从该快照读取本轮结果。
@@ -32,7 +32,7 @@
 
 切换模型只在 `target != current` 时发生，同模型直接进入下一步，不 reject、不 select。
 
-### 消息形态（v1.1.0）
+### 消息形态（v1.01）
 
 - Host 不调用 `session.append(...)` 手写消息，不给 `decision.messages` 塞 runtime-context；只更新 `systemPrompt.context` 的状态，由运行时生成 `user/message` surfaceOp=`append`、`source.kind='runtime-context'`、`source.form='snapshot'` 的快照。模型看到的内容由系统上下文负责；它不是 `role=user, source.kind=user` 的人工输入。
 - `publishRoute` 的 section 文本以内部说明开头，随后是一行 `BA_COLLAB_ROUTE_V1 <JSON>`，再接仅模型需要执行的路由指令。记录含 `v/id/at/mode/status/level/reason/error/plan/selection/roleName/target/worker/same/switched/progressPath/showPlan`；`showPlan` 已按 `verbose` 处理，模型指令仍携带完整编排信息。
@@ -50,7 +50,7 @@
 
 失败策略（fail-open）：任何异常/超时/无文本 → 不切换、不 reject，沿用当前模型直接进入本轮；发布 `status: 'failed'` 的路由记录，由结果卡显示「评审未完成」及原因与保守策略说明。
 
-## 4. 结果卡与模型上下文（v1.1.0）
+## 4. 结果卡与模型上下文（v1.01）
 
 Host 不再生成面向用户的 notice 文案，`formatL0Notice` / `formatRouteNotice` / `formatAdviceNotice` 等旧函数已移除。`publishRoute` 生成的动态上下文含内部标题、`BA_COLLAB_ROUTE_V1 <JSON>` 与模型专用指令，不直接显示给用户。Client 的 `parseReviewRecord` 校验记录，`reviewPresentation` / `ReviewResultCard` 组织只读展示：
 
@@ -74,7 +74,7 @@ L1 执行指令要求：直接独立完成、不要调用 subagent / subagent_fo
 
 ## 6. 设置页（client.js）
 
-- 模块级：`exports.inject = ['slots', 'configForms', 'remote', 'remote.models', 'remote.workspaceFiles', 'sidebarRightTabs', 'uiConversation']`（`uiConversation` 用于 v1.1.0 的评审结果卡，见 §13.2）。
+- 模块级：`exports.inject = ['slots', 'configForms', 'remote', 'remote.models', 'remote.workspaceFiles', 'sidebarRightTabs', 'uiConversation']`（`uiConversation` 用于 v1.01 的评审结果卡，见 §13.2）。
 - `apply(ctx)`：`form = ctx.configForms.get('dsh-Better-Agents-Collaboration')`；face 注入 `{ hooks: { configForm: form }, pluginCtx: ctx, saveChanges }`；`ctx.effect(() => ctx.configForms.whileServed([NS], () => ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id: 'dsh-Better-Agents-Collaboration', order: 90, label: () => '多Agent协作增强', inject: face }, SettingsSection))))`。`apply` 还注册评审结果卡与分工面板，分别在 §13.2 与 §10 说明。
 - 组件：`props.useConfigForm(v => v)` 得到快照（`status` / `value` / `writable`）；内部 `draft` 与基线 `toDraft(snapshot.value)` 做差异比较，只提交变更字段；`saveChanges(patch)` 顺序调用 `form.set(key, value)`，返回 `false` 视为字段被拒并抛错汇总（成功 `{ok:true}`；失败 `{ok:false,error,saved,field}`，错误信息会说明「已保存 N 项；字段 X 未被接受…，后续字段未提交」）。
 - 模型下拉：`remote.models.catalog()`；`resolveModelsApi()` 兼容 `ctx.remote.models` 与 `ctx['remote.models']` 两种挂载；响应兼容 `{ok,value:{groups}}` 与直接 `{groups}`；`value` 采用 `provider + ' :: ' + model` 编码；空串 = 自动识别（推荐）；当前值不在目录时保留一个「当前配置（不在目录中）」选项。目录加载失败只降级为提示，不影响保存自动识别。
@@ -185,11 +185,11 @@ L1 执行指令要求：直接独立完成、不要调用 subagent / subagent_fo
 - 统计卡（评审次数、L0/L1/L2 分布、最近路由记录）——需要持久化少量统计状态（建议存 profile storage 或工作区 `.agent-team/`）。
 - 真实 UI 走查后微调配色与文案；评估在面板中支持点击子 Agent 跳转其会话。
 
-## 13. v1.1.0：独立评审结果卡与动态路由上下文（2026-12-15）
+## 13. v1.01：独立评审结果卡与动态路由上下文（2026-12-15）
 
 ### 13.1 需求与 Host 设计
 
-v1.0.0 把路由结论/执行指令作为两条 `role=user, source.kind=better-agents-collaboration` 的 notice 消息放进对话。内容能看到，但会作为用户发言打断会话，且 L0/L1 没有统一的结果卡。v1.1.0 的目标是：评审后向用户展示「是否选择多 Agent、理由、执行模型、L2 建议分工」，同时把模型专用指令保留在模型上下文而不当成用户消息。
+v1.0.0 把路由结论/执行指令作为两条 `role=user, source.kind=better-agents-collaboration` 的 notice 消息放进对话。内容能看到，但会作为用户发言打断会话，且 L0/L1 没有统一的结果卡。v1.01 的目标是：评审后向用户展示「是否选择多 Agent、理由、执行模型、L2 建议分工」，同时把模型专用指令保留在模型上下文而不当成用户消息。
 
 - **状态**：`state.reviews` 按 `session.id` 保存 `{ modelText, record }`；`state.redrive` 仅保存 `newId -> { createdAt, recordId }`，不再携带 notice/instruction/carry。`publishRoute(sid, record, instruction)` 生成模型文本并记住记录，无 message id、无 `role`。
 - **动态上下文**：`ctx.systemPrompt.context({ name: 'better-agents-collaboration:route', order: 130, interpolate: false, text })`。record 含 `v:1, id, at, mode, status, level, reason, error, plan, selection, roleName, target, worker, same, switched, progressPath, showPlan`。其中 section 以 `BA_COLLAB_ROUTE_V1 <JSON>` 编码结构化记录，随后是内部执行指令。模型读取的是完整动态上下文；用户卡片只取校验后的字段。
@@ -218,6 +218,6 @@ v1.0.0 把路由结论/执行指令作为两条 `role=user, source.kind=better-a
 
 ### 13.4 版本与文件
 
-- `package.json` 升级为 `1.1.0`，新增 `scripts.test`，发布文件包含 `test/`；`pnpm-lock.yaml` 不需要因 scripts 变更重写。
+- `package.json` 升级为 `1.01`，新增 `scripts.test`，发布文件包含 `test/`；`pnpm-lock.yaml` 不需要因 scripts 变更重写。
 - 代码改动位于 `index.mjs`、`client.js`；回归测试位于 `test/host.test.mjs`、`test/client.test.mjs`；改进说明与版本记录位于 `README.md`、`CHANGELOG.md`、`docs/DETAIL.md` 及 `locale/zh.json`、`locale/en.json`。
-- v1.0.0 历史内容（§8–§11 中的旧 notice、24/15/12 项临时断言与配置记录）保留作归档，不是 v1.1.0 的验证结果。
+- v1.0.0 历史内容（§8–§11 中的旧 notice、24/15/12 项临时断言与配置记录）保留作归档，不是 v1.01 的验证结果。

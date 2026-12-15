@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![DeepSeek Harness](https://img.shields.io/badge/DeepSeek%20Harness-0.3.0--rc.2-1f6feb)
-![Version](https://img.shields.io/badge/version-v1.1.0-success)
+![Version](https://img.shields.io/badge/version-v1.01-success)
 [![GitHub](https://img.shields.io/badge/GitHub-Longqi789%2Fdsh--Better--Agents--Collaboration-181717?logo=github)](https://github.com/Longqi789/dsh-Better-Agents-Collaboration)
 
 > 让 DeepSeek Harness Desktop 的多 Agent 协作从「不主动、不明显」变成「每个任务先评审并及时调用」。
@@ -188,7 +188,7 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 - **评审是独立模型调用**：默认 `maxTokens: 4096`、超时 45000ms；原始评审响应不写入对话历史。插件只把结构化路由记录与模型专用指令放进动态运行时上下文；记录随 runtime-context snapshot 持久化，并由客户端渲染为只读结果卡。推理模型的思考过程会占用输出预算，若所选模型思考链很长，结果卡仍可能显示「评审未完成」，可调高超时或改选评审模型。
 - **切模型只在目标角色模型与当前会话模型不同时发生**，且选择是会话级持久的（见「快速上手」说明）。
 - **侧边栏分工面板的数据来源**：分工表 / 产物索引 / 进度区来自当前会话工作目录下的 `progressFile`（最多显示前 400 行，每 4 秒轮询一次，可点「刷新」）；子 Agent 实时状态来自浏览器端 `useSessions` 中的 `subagentCatalog` 投影与会话运行状态。面板按 Markdown 标题关键词与表格解析进度文件，手工改写成非标准格式的内容可能只显示在进度区。
-- **界面与端到端验证程度**：v1.0.0 的历史实测已完成 L0/L1/L2 评审、模型切换、子 Agent 委派、进度文件与 fail-open；当时设置页、侧边栏分工面板及更新后的路由结论的桌面端视觉验收受 CUA `getApp` 超时限制。v1.1.0 已用 `node --test test/host.test.mjs test/client.test.mjs` 验证 18 项 Host/Client 回归测试全部通过，并在真实 DSH Desktop 中热重载为 `enabled: true`、`fiberPhase: active`；新结果卡的真实桌面端视觉与交互走查仍未完成，见 [docs/DETAIL.md](docs/DETAIL.md) 第 13 节。如果遇到界面或行为异常，请带 DSH 版本与复现步骤反馈。
+- **界面与端到端验证程度**：v1.0.0 的历史实测已完成 L0/L1/L2 评审、模型切换、子 Agent 委派、进度文件与 fail-open；当时设置页、侧边栏分工面板及更新后的路由结论的桌面端视觉验收受 CUA `getApp` 超时限制。v1.01 已用 `node --test test/host.test.mjs test/client.test.mjs` 验证 18 项 Host/Client 回归测试全部通过，并在真实 DSH Desktop 中热重载为 `enabled: true`、`fiberPhase: active`；新结果卡的真实桌面端视觉与交互走查仍未完成，见 [docs/DETAIL.md](docs/DETAIL.md) 第 13 节。如果遇到界面或行为异常，请带 DSH 版本与复现步骤反馈。
 - 本插件使用非公开稳定性承诺的 DSH 插件接口（`agent/pre-step` waterfall、`systemPrompt.context`、`uiConversation` 事件定义、`conversation.chat.node` 插槽、`configForms`、`settings.section`、`window.__ModuleLoader__` 等），DSH 升级后可能需要适配。
 
 ## 贡献
@@ -203,4 +203,4 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 
 ## 版本记录
 
-详见 [CHANGELOG.md](CHANGELOG.md)。当前版本：`v1.1.0`（2026-12-15）。
+详见 [CHANGELOG.md](CHANGELOG.md)。当前版本：`v1.01`（2026-12-15）。
