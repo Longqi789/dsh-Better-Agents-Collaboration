@@ -241,3 +241,36 @@ v1.0.0 把路由结论/执行指令作为两条 `role=user, source.kind=better-a
 - `node --test --test-isolation=none test/host.test.mjs test/client.test.mjs test/resume.test.mjs` → **33 pass / 0 fail**（Host 19、Client 7、resume 纯函数 7）；`node --check index.mjs client.js lib/resume.js` 通过。
 - 用例覆盖：同模型续接（不重评、写 route-state.json）；需切模型的续接（reject-重投时序、过期 redrive 取消）；跨重启恢复（新实例从 route-state.json 读回、`calls.length===0`）；跳过消息撤回卡片后「继续」仍可续接；带历史评审提示（含会话历史、上一轮路由记录）；历史末尾缺助手回复的中断标注；`resumeRoute=false` 时「继续任务」走常规评审；「继续帮我写一个新的爬虫」不误走快速路径；Client 续接徽标（`L2 · 续接`/`L1 · 续接`）与 `from`/`prevReason` 截断。
 - 沙箱注意：Windows 沙箱内 `node --test` 因子进程 spawn 触发 EPERM（命名管道边界），需 `--test-isolation=none`；沙箱外 `npm test` 正常。
+
+## 15. v1.3.0：侧边栏模型与 Token 用量（2026-12-16）
+
+### 15.1 需求与口径
+
+用户希望在同一侧边栏面板看到：① 模型在评审与编排中各消耗了多少 Token（分列展示）；② 每个分工名称下方以小字显示该分工实际使用的模型；③ 分工完成后以小字显示其 Token 消耗。允许在「换算金额」与「万 Token」两种展示中选更省钱的方案——选用万 Token 格式：金额换算需要模型计费表与外部查询，万 Token 直接读 DSH 已上报的 usage，零额外开销、零网络请求。
+
+统计口径（依据 `@deepseek-ai/dsh-llm/src/types.ts:174–196` 的 `TokenUsage`）：`inputTokens` 只含未缓存输入，缓存输入分列在 `cacheReadTokens` / `cacheWriteTokens`，`reasoningTokens` 不与输出重复计。总量优先采用渠道上报的 `totalTokens`，缺失时按「inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens」合计，仍缺则记为「未上报」。
+
+### 15.2 Host：`lib/usage.js` 投影
+
+- **投影定义**：`usageProjection = { key: 'betterAgentsUsage', stateVersion: 1, stateSchema, init, apply, wire: { viewSchema, summary: false, view } }`，注册在 `index.mjs` 的 `apply` 开头（`await ctx.sessionProjections.register(usageProjection)`，`inject` 增加 `'sessionProjections'`）。状态为纯 JSON，`apply` 同步且对无关事件返回同一引用；`wire.summary=false` 表示列表行不携带该键。
+- **fold 规则**（均以 `event.seq` 为水印，`seq <= state.seq` 忽略，防重复投递与回退）：
+  - 根会话：`user/message` + `surfaceOp='append'` + `source.kind='runtime-context'` + `form='snapshot'` 时扫描 section 名 `better-agents-collaboration:route` 的文本，按 `BA_COLLAB_ROUTE_V1 ` 前缀解析评审记录：新 `id` 开新任务（重置 models/childIds，restorable 旧任务存入 `previous`）；`resumed:true` 且 `from`/`level` 与 `previous` 匹配时沿用其 `review`、`models`、`childIds`（续接不重复计费）。不含路由 section 的完整快照置 `active=false`（无评审的空会话停账）。
+  - 模型回复：`assistant/message` 按 `data.message.source.{provider,model}` 累计 `tokenTotal(data.usage)`；`total=null` 的回复计 `missing+1`。
+  - 选择与子会话：`request/context` 记当前实际路由模型；`subagent/catalog` 在 L2 任务下收集 `childId`（去重）。
+  - 子会话（`header.origin==='subagent'`）：init 即 `{kind:'agent'}`，只累计自身 `assistant/message`；`turn/end` 记 `end=reason.kind`（completed / error / aborted 等）。
+  - `init(header, inheritedEventCount)`：子会话以 `inheritedEventCount` 为初始水印，fork 继承的前缀不重复计；历史回放不依赖 deprecated 的 `ownEvents()`。
+- **评审用量入记录**：`callReviewer` 捕捉流内 `type==='usage'` 块，经 `tokenTotal` 得到 `review.total`；`reviewedRecord` 为常规评审（含 fail-open / L0 / advice / no-target）的记录追加 `review: { model: 评审角色模型, total }`。续接快速路径的 `makeRouteRecord` 不带 `review`，由投影从上一轮沿用。
+- **编排命名约定**：L2 `buildInstruction` 的「建议分工」后追加一行——按表分派时 subagent 的 `description` 写成「[分工N] 角色名」（N 为表中序号，如 `[分工2] 测试员`），供侧栏把子会话用量关联到分工行；新增分工不加编号。
+
+### 15.3 Client：面板接入
+
+- **inject 与服务**：`client.js` 的 `inject` 增加 `'sessions'`、`'locale'`。`apply` 内若 `ctx.locale` 存在则注册 `USAGE_COPY`（`zh` / `en` 两份）并 `usageText = ctx.locale.bind(USAGE_NS)`；文案不依赖文案服务时回退 `defaultCopy`。
+- **读取**：`BoardTab` 用 `props.useProjection('betterAgentsUsage')` 订阅父会话用量（Host 投影直接推送到 Client，无轮询）；`props.useSessions` 提供 `projectionsBySession[id].values['betterAgentsUsage']`（子 Agent）与 `state`（error / migration-required 时显示重试卡）。挂载、手动刷新、出现新子会话时通过 `props.pluginCtx.sessions.refreshProjections(id)` 补读缺失会话。
+- **分工行**：`roleIndex` 严格匹配 `[分工N] 角色名`（或全量唯一匹配的 label/name/task），重名或无一返回 -1；`boardPlan` 以本轮任务 `plan` 为准（会话 ID 匹配时继承进度文件状态），无法关联的子 Agent 标「未关联，见下方子 Agent」不猜归属。行内小字：实际模型 + 累计用量（`formatTokens`：<10000 精确 Token，否则两位小数万 Token）；未启动分工显示「建议 + 工作模型」；无用量显示「用量未上报 / 等待上报」。
+- **任务用量卡**：`taskUsageCard` 位于面板 header 之后、分工表之前：评审行（失败显示「评审失败」，续接显示「原评审」并沿用上一轮 `review`）→ 编排（L2 非仅建议）或主会话（L1/L0）标题 → `modelLines`（每个实际模型一行「模型 + 累计 Token + 未上报次数」，切换前的等待行「等待上报」）。`scope` 说明「按模型累计输入和输出，含缓存。编排不含子 Agent。」作为悬停提示。
+
+### 15.4 验证与限制（2026-12-16）
+
+- 离线回归：`node --test --test-isolation=none test/host.test.mjs test/client.test.mjs test/resume.test.mjs test/usage.test.mjs` → **40 pass / 0 fail**（Host 19、Client 7、resume 7、usage 7）；`node --check index.mjs client.js lib/resume.js lib/usage.js` 通过。
+- 用例：`tokenTotal` 缓存分量与总量优先；根会话建任务/累计/同 seq 同 childId 去重；子会话独立累计与 `missing`；续接沿用 `previous` 的 review/models/childIds；新任务重置但保留 `previous`；无路由快照停账；旧 seq/负数不回退。
+- 已知限制：v1.2.0 及更早任务没有 `review` 用量（显示「未上报」）；`assistant/attempt` 与流内 usage 不计入（与 DSH 事件口径一致）；子 Agent 显示依赖父会话 `subagentCatalog` 投影与子会话 `betterAgentsUsage` 投影，历史旧会话由投影按日志回放补齐；窄栏下模型名可换行，长名截断在组件层处理。

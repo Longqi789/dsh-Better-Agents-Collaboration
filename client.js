@@ -13,7 +13,7 @@ window.__ModuleLoader__.load({
     var h = React.createElement
 
     var NS = 'dsh-Better-Agents-Collaboration'
-    var inject = ['slots', 'configForms', 'remote', 'remote.models', 'remote.workspaceFiles', 'sidebarRightTabs', 'uiConversation']
+    var inject = ['slots', 'configForms', 'remote', 'remote.models', 'remote.workspaceFiles', 'sidebarRightTabs', 'uiConversation', 'sessions', 'locale']
     // remote.workspaceFiles 已列入 inject（官方文件面板同样如此声明），确保挂载面板前服务已就绪；
     // 读取处仍保留 resolveFilesApi 双挂载兼容 + 不可用提示，精简客户端缺该服务时面板降级为错误横幅。
     var h0 = NS
@@ -24,6 +24,31 @@ window.__ModuleLoader__.load({
     var PROGRESS_FALLBACK = '.agent-team/PROGRESS.md'
     var PROGRESS_MAX_LINES = 400
     var PANEL_POLL_MS = 4000
+    var USAGE_KEY = 'betterAgentsUsage'
+    var USAGE_NS = NS + '.usage'
+    var USAGE_COPY = {
+      zh: {
+        title: '任务用量', review: '评审', previous: '原评审', lead: '编排', main: '主会话',
+        failed: '评审失败', resumed: '续接', advice: '仅建议', unknown: '模型未记录', suggested: '建议',
+        pending: '待分派', waiting: '等待上报', missing: '用量未上报', partial: '部分上报',
+        done: '已完成', running: '运行中', stopped: '已中断', error: '失败', external: '外部',
+        noPlan: '本次评审未生成分工。', tokens: 'Token', unit: '万 Token',
+        guide: '查看评审、编排和各分工的模型、Token 用量与进度', refresh: '刷新用量和共享进度',
+        scope: '按模型累计输入和输出，含缓存。编排不含子 Agent。', unavailable: '用量暂不可用',
+        unlinked: '未关联，见下方子 Agent', retry: '用量暂不可用，点击「刷新」重试',
+      },
+      en: {
+        title: 'Task usage', review: 'Review', previous: 'Original review', lead: 'Orchestration', main: 'Main session',
+        failed: 'Review failed', resumed: 'Resumed', advice: 'Advice only', unknown: 'Model unavailable', suggested: 'Suggested',
+        pending: 'Unassigned', waiting: 'Awaiting usage', missing: 'Usage not reported', partial: 'Partial usage',
+        done: 'Completed', running: 'Running', stopped: 'Interrupted', error: 'Failed', external: 'External',
+        noPlan: 'No roles in this review.', tokens: 'tokens', unit: '× 10,000 tokens',
+        guide: 'View models, token usage and progress for each role, review and orchestration', refresh: 'Refresh usage and shared progress',
+        scope: 'Input including cache, plus output. Orchestration excludes child agents.', unavailable: 'Usage unavailable',
+        unlinked: 'Unassigned, see agents below', retry: 'Usage unavailable, press Refresh to retry',
+      },
+    }
+    function defaultCopy(key) { return USAGE_COPY.zh[key] }
     // 与 Host 侧 index.mjs 对齐：评审记录编码在动态运行时上下文的一个 section 内。
     var ROUTE_CONTEXT_NAME = 'better-agents-collaboration:route'
     var ROUTE_RECORD_PREFIX = 'BA_COLLAB_ROUTE_V1 '
@@ -560,18 +585,17 @@ window.__ModuleLoader__.load({
     }
 
     // 把当前会话及其后代子 Agent 拍平成列表（广度/深度优先，防环，最多 4 层）。
-    function flattenSubagents(sessionsState, rootId) {
+    function flattenSubagents(sessionsState, rootId, childIds) {
       var out = []
       if (!sessionsState || !rootId) return out
       var byId = sessionsState.byId || {}
       var projs = sessionsState.projectionsBySession || {}
-      var seen = {}
+      var seen = Object.create(null)
       seen[rootId] = true
       function catalogOf(id) {
         var p = projs[id]
-        var v = p && p.values
-        if (!v && byId[id] && byId[id].projectionValues) v = byId[id].projectionValues
-        var list = v && v.subagentCatalog
+        var list = p && p.values && p.values.subagentCatalog
+        if (!list && byId[id] && byId[id].projectionValues) list = byId[id].projectionValues.subagentCatalog
         return Array.isArray(list) ? list : []
       }
       function walk(parentId, depth) {
@@ -579,13 +603,19 @@ window.__ModuleLoader__.load({
         for (var i = 0; i < list.length; i++) {
           var e = list[i]
           if (!e || !e.id || seen[e.id]) continue
+          if (!depth && childIds && !childIds.includes(e.id)) continue
           seen[e.id] = true
           var s = byId[e.id]
           var external = e.mode === 'external'
           var running = !external && !!(s && s.running === true)
+          var snapshot = projs[e.id]
+          var usage = !external && snapshot && snapshot.values && snapshot.values[USAGE_KEY]
           out.push({
             id: e.id,
             label: e.label || e.name || '',
+            name: e.name || '',
+            usage: usage && usage.kind === 'agent' ? usage : null,
+            unavailable: !!(snapshot && (snapshot.state === 'error' || snapshot.state === 'migration-required')),
             mode: e.mode || '',
             depth: depth,
             running: running,
@@ -607,11 +637,131 @@ window.__ModuleLoader__.load({
       return String(mode || '子Agent')
     }
 
-    function subStatusOf(sub) {
-      if (sub.external) return { text: '外部', tone: 'neutral' }
-      if (sub.running) return { text: '运行中', tone: 'brand' }
+    function subStatusOf(sub, t) {
+      t = t || defaultCopy
+      if (sub.external) return { text: t('external'), tone: 'neutral' }
+      if (sub.running) return { text: t('running'), tone: 'brand' }
+      var end = sub.usage && sub.usage.end
+      if (end === 'completed') return { text: t('done'), tone: 'success' }
+      if (end) return { text: t(end === 'error' ? 'error' : 'stopped'), tone: 'danger' }
       if (!sub.known) return { text: '等待启动', tone: 'neutral' }
       return { text: '已结束 / 空闲', tone: 'neutral' }
+    }
+
+    // 只在本次目录内解析分工。显式序号必须和角色名吻合，旧记录仅接受唯一的完整标签。
+    function roleIndex(plan, agent) {
+      if (agent.depth) return -1
+      var label = (agent.label || '').trim()
+      var tag = /^\[分工(\d+)\]\s*(.*)$/.exec(label)
+      if (tag) {
+        var i = Number(tag[1]) - 1
+        return plan[i] && plan[i].role === tag[2] ? i : -1
+      }
+      var found = -1
+      for (var n = 0; n < plan.length; n++) {
+        var p = plan[n]
+        if ((p.role && (p.role === label || p.role === agent.name)) || (p.task && p.task === label)) {
+          if (found !== -1) return -1
+          found = n
+        }
+      }
+      return found
+    }
+
+    function boardPlan(task, parsed, sessionId, agents) {
+      var owner = parsed.meta['会话 ID']
+      var sameSession = !owner || owner === '-' || owner === sessionId
+      var filePlan = sameSession ? parsed.plan : []
+      var plan = task ? task.plan : filePlan
+      var rows = plan.map(function (p, i) {
+        var saved = filePlan.find(function (r) { return r.role === p.role && r.task === p.task })
+        return { index: p.index || String(i + 1), role: p.role, task: p.task, status: saved ? saved.status : '', agents: [] }
+      })
+      // 无本次路由证据时不把历史子会话的消耗分摊进文件。
+      var mapped = new Set()
+      if (task) agents.forEach(function (agent) {
+        if (!task.childIds.includes(agent.id)) return
+        var i = roleIndex(plan, agent)
+        if (i >= 0) { rows[i].agents.push(agent); mapped.add(agent.id) }
+      })
+      var unassigned = !!task && agents.some(function (agent) {
+        return task.childIds.includes(agent.id) && !mapped.has(agent.id)
+      })
+      rows.forEach(function (row) {
+        // 已有证据但无法唯一关联的子 Agent 不猜归属，用提示引导到下方实时列表。
+        if (!row.agents.length && !row.status && unassigned) row.unassigned = true
+      })
+      return rows
+    }
+
+    function rowStatus(row, t) {
+      var list = row.agents
+      if (!list.length) {
+        if (row.status) return { text: row.status, tone: toneOfStatus(row.status) }
+        if (row.unassigned) return { text: t('unlinked'), tone: 'neutral' }
+        return { text: t('pending'), tone: 'neutral' }
+      }
+      var states = list.map(function (a) { return subStatusOf(a, t) })
+      return states.find(function (s) { return s.tone === 'brand' }) ||
+        states.find(function (s) { return s.tone === 'danger' }) ||
+        states.find(function (s) { return s.tone !== 'success' }) || states[0]
+    }
+
+    function formatTokens(n, t) {
+      t = t || defaultCopy
+      if (!Number.isSafeInteger(n) || n < 0) return t('missing')
+      return n < 10000 ? n.toLocaleString('en-US') + ' ' + t('tokens') : (n / 10000).toFixed(2) + ' ' + t('unit')
+    }
+
+    function modelLines(view, suggested, t) {
+      var lines = []
+      if (view && view.models) view.models.forEach(function (m) {
+        var label = m.model || t('unknown')
+        var suffix = m.missing && m.total != null ? ' · ' + t('partial') : ''
+        lines.push({ model: label, value: formatTokens(m.total, t) + suffix,
+          title: label + ' · ' + (m.total == null ? t('missing') : m.total.toLocaleString('en-US') + ' ' + t('tokens')) + suffix })
+      })
+      if (view && view.selected && !view.end && !lines.some(function (line) { return line.model === view.selected })) {
+        lines.push({ model: view.selected, value: t('waiting') })
+      }
+      if (!lines.length) {
+        var fallback = view && view.selected || (suggested ? t('suggested') + ' ' + suggested : t('unknown'))
+        lines.push({ model: fallback, value: view && !view.end ? t('waiting') : t('missing') })
+      }
+      return lines
+    }
+
+    function usageLine(line, key) {
+      return h('div', { key: key, style: B.usage, title: line.title },
+        h('span', { style: { minWidth: 0, overflowWrap: 'anywhere' } }, line.model),
+        line.value ? h('span', { style: B.amount }, line.value) : null)
+    }
+
+    function agentLines(agent, t) {
+      if (!agent.usage) return usageLine({ model: t('unknown'), value: t(agent.unavailable ? 'unavailable' :
+        agent.running ? 'waiting' : 'missing') }, agent.id)
+      return modelLines(agent.usage, '', t).map(function (line, i) { return usageLine(line, agent.id + ':' + i) })
+    }
+
+    function taskUsageCard(task, t) {
+      if (!task) return null
+      var lead = task.level === 'L2' && task.status === 'ok' && !task.advice
+      var review = task.status === 'failed' ? 'failed' : task.resumed ? 'previous' : 'review'
+      var badge = [task.level, task.resumed ? t('resumed') : '', task.advice ? t('advice') : ''].filter(Boolean).join(' · ')
+      return h('div', { style: B.card },
+        h('div', { style: B.cardTitle, title: t('scope') }, t('title'), h('span', { style: B.sub }, badge)),
+        h('div', { style: B.role }, t(review)),
+        usageLine(modelLines({ models: [task.review] }, '', t)[0], 'review'),
+        h('div', { style: Object.assign({}, B.role, { borderTop: '1px solid ' + C.border, paddingTop: 6 }) }, t(lead ? 'lead' : 'main')),
+        modelLines(task, !task.advice && task.target, t).map(usageLine))
+    }
+
+    function taskUnavailableCard(parentSnapshot, t) {
+      var failed = parentSnapshot && (parentSnapshot.state === 'error' || parentSnapshot.state === 'migration-required')
+      if (!failed) return null
+      return h('div', { style: Object.assign({}, B.card, { borderColor: C.danger }) },
+        h('div', { style: B.cardTitle }, t('title'), h('span', { style: B.sub }, '!')),
+        h('div', { style: B.empty }, t('retry')))
     }
 
     function toneOfStatus(raw) {
@@ -906,6 +1056,8 @@ window.__ModuleLoader__.load({
       head: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
       title: { margin: 0, fontSize: 16, fontWeight: 650, lineHeight: '24px' },
       sub: { color: C.secondary, fontSize: 11.5, lineHeight: '17px', wordBreak: 'break-word' },
+      usage: { display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: '1px 8px', color: C.secondary, fontSize: 11.5, lineHeight: '17px', minWidth: 0 },
+      amount: { marginLeft: 'auto', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
       card: { border: '1px solid ' + C.border, borderRadius: C.radius, background: C.bg, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 },
       cardTitle: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12, fontWeight: 600, color: C.secondary, letterSpacing: 0.2 },
       empty: { color: C.secondary, fontSize: 12, lineHeight: '18px', padding: '2px 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
@@ -934,8 +1086,12 @@ window.__ModuleLoader__.load({
       var progressFile = (cfgValue && typeof cfgValue.progressFile === 'string' && cfgValue.progressFile.trim()) ? cfgValue.progressFile.trim() : PROGRESS_FALLBACK
 
       var sessionId = props.sessionId
+      var t = props.usageText || defaultCopy
       var sessionsState = (typeof props.useSessions === 'function') ? props.useSessions(function (s) { return s }) : null
-      var subagents = flattenSubagents(sessionsState, sessionId)
+      var projected = (typeof props.useProjection === 'function') ? props.useProjection(USAGE_KEY) : null
+      var task = projected && projected.kind === 'task' ? projected : null
+      var parentSnapshot = sessionsState && sessionsState.projectionsBySession && sessionsState.projectionsBySession[sessionId]
+      var subagents = flattenSubagents(sessionsState, sessionId, task && task.childIds)
       var runningCount = 0
       for (var r = 0; r < subagents.length; r++) if (subagents[r].running) runningCount++
 
@@ -945,6 +1101,19 @@ window.__ModuleLoader__.load({
       var tickState = React.useState(0)
       var tick = tickState[0]
       var setTick = tickState[1]
+
+      // 首次挂载、出现新子会话或手动刷新时才补读缺少的投影。后续由 DSH 推送，不轮询用量。
+      var missingIds = subagents.filter(function (a) { return !a.external && !a.usage && !a.unavailable }).map(function (a) { return a.id })
+      var missingKey = JSON.stringify(missingIds)
+      React.useEffect(function () {
+        var api = props.pluginCtx && props.pluginCtx.sessions
+        if (!api || !sessionId || typeof api.refreshProjections !== 'function') return
+        function refresh(id) {
+          try { Promise.resolve(api.refreshProjections(id)).catch(function () {}) } catch (e) { /* 旧客户端降级 */ }
+        }
+        if (projected === undefined || tick) refresh(sessionId)
+        subagents.forEach(function (a) { if (!a.external && (tick || !a.usage)) refresh(a.id) })
+      }, [sessionId, tick, missingKey])
 
       React.useEffect(function () {
         var alive = true
@@ -994,10 +1163,13 @@ window.__ModuleLoader__.load({
       }, [sessionId, progressFile, tick])
 
       var parsed = parseProgress(file.text)
+      var plan = boardPlan(task, parsed, sessionId, subagents)
+      var unavailable = taskUnavailableCard(task ? null : parentSnapshot, t)
+      var sameFile = !parsed.meta['会话 ID'] || parsed.meta['会话 ID'] === sessionId || parsed.meta['会话 ID'] === '-'
 
       var header = h('div', { style: B.head },
         h('h1', { style: B.title }, '多Agent分工面板'),
-        h('button', { type: 'button', style: B.btn, title: '立即重新读取共享进度文件', onClick: function () { setTick(function (n) { return n + 1 }) } }, '刷新')
+        h('button', { type: 'button', style: B.btn, title: t('refresh'), onClick: function () { setTick(function (n) { return n + 1 }) } }, '刷新')
       )
 
       var sourceInfo = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
@@ -1034,7 +1206,7 @@ window.__ModuleLoader__.load({
       if (metaCreated && metaCreated !== '-') metaBits.push('创建：' + metaCreated)
       var metaSummary = parsed.meta['任务摘要']
       var metaCard = null
-      if (metaBits.length || (metaSummary && metaSummary !== '（由主 Agent 补充）')) {
+      if (!task && sameFile && (metaBits.length || (metaSummary && metaSummary !== '（由主 Agent 补充）'))) {
         metaCard = h('div', { style: B.card },
           metaBits.length ? h('div', { style: B.metaRow }, metaBits.map(function (m, i) { return h('span', { key: 'm' + i }, m) })) : null,
           metaSummary ? h('div', { style: B.empty }, '任务摘要：' + metaSummary) : null
@@ -1044,21 +1216,27 @@ window.__ModuleLoader__.load({
       // 一、分工表
       var planChildren = [h('div', { key: 'title', style: B.cardTitle },
         h('span', null, '评审分工表'),
-        h('span', { style: B.sub }, parsed.plan.length ? parsed.plan.length + ' 项' : '')
+        h('span', { style: B.sub }, plan.length ? plan.length + ' 项' : '')
       )]
-      if (!parsed.plan.length) {
-        planChildren.push(h('div', { key: 'empty', style: B.empty }, file.status === 'missing'
+      if (!plan.length) {
+        planChildren.push(h('div', { key: 'empty', style: B.empty }, task ? t('noPlan') : file.status === 'missing'
           ? '进度文件生成后，主 Agent 写入的分工表会显示在这里。'
           : '尚无分工记录：主 Agent 可在进度文件的「一、分工表」中补充角色与子任务。'))
       } else {
-        parsed.plan.forEach(function (row, i) {
+        plan.forEach(function (row, i) {
+          var status = rowStatus(row, t)
+          var suggested = task ? task.worker : metaWorker
+          var pending = status.tone === 'neutral' && suggested && suggested !== '-'
           planChildren.push(h('div', { key: 'p' + i, style: Object.assign({}, B.planRow, i === 0 ? { borderTop: 'none', paddingTop: 0 } : null) },
             h('span', { style: B.index }, row.index || String(i + 1)),
             h('div', { style: B.planMain },
               h('div', { style: B.roleLine },
                 h('span', { style: B.role }, row.role || '未命名角色'),
-                row.status ? pill(row.status, toneOfStatus(row.status)) : null
+                pill(status.text, status.tone)
               ),
+              row.agents.length ? row.agents.map(function (a) { return agentLines(a, t) }) :
+                usageLine({ model: pending ? t('suggested') + ' ' + suggested : t('unknown'),
+                  value: status.tone === 'neutral' ? '' : t('missing') }, 'suggestion'),
               row.task ? h('div', { style: B.task }, row.task) : null
             )
           ))
@@ -1075,7 +1253,7 @@ window.__ModuleLoader__.load({
         subChildren.push(h('div', { key: 'empty', style: B.empty }, '当前会话还没有子 Agent。L2 任务由编排模型分派 subagent 后，会实时显示在这里。'))
       } else {
         subagents.forEach(function (sb, i) {
-          var st = subStatusOf(sb)
+          var st = subStatusOf(sb, t)
           var name = sb.label ? sb.label : ('子Agent ' + shortLabel(sb.id, 8))
           subChildren.push(h('div', { key: 's' + i, style: Object.assign({}, B.item, i === 0 ? { borderTop: 'none', paddingTop: 0 } : null, { marginLeft: sb.depth * 14 }), title: String(sb.id) },
             h('div', { style: B.roleLine },
@@ -1083,6 +1261,7 @@ window.__ModuleLoader__.load({
               pill(st.text, st.tone),
               h('span', { style: B.sub }, describeMode(sb.mode))
             ),
+            agentLines(sb, t),
             h('div', { style: B.sub },
               h('span', { style: Object.assign({}, B.mono, { color: C.secondary }) }, shortLabel(sb.id, 18)),
               sb.createdAt ? ' · 创建于 ' + fmtClock(sb.createdAt) : ''
@@ -1128,12 +1307,14 @@ window.__ModuleLoader__.load({
 
       return h('div', { style: B.root },
         header,
-        sourceInfo,
-        banner,
+        taskUsageCard(task, t),
+        unavailable,
         metaCard,
         loadingNode,
         planCard,
         subCard,
+        sourceInfo,
+        banner,
         artCard,
         progressCard
       )
@@ -1142,6 +1323,11 @@ window.__ModuleLoader__.load({
     // ───────────── 插件入口 ─────────────
     function apply(ctx) {
       var form = ctx.configForms.get(NS)
+      var usageText = defaultCopy
+      if (ctx.locale) {
+        ctx.effect(function () { return ctx.locale.register(USAGE_NS, USAGE_COPY) })
+        usageText = ctx.locale.bind(USAGE_NS)
+      }
 
       function saveChanges(patch) {
         var keys = Object.keys(patch || {})
@@ -1181,6 +1367,7 @@ window.__ModuleLoader__.load({
         return {
           hooks: { configForm: form },
           pluginCtx: ctx,
+          usageText: usageText,
         }
       }
 
@@ -1205,7 +1392,7 @@ window.__ModuleLoader__.load({
             id: 'multi-agent-board',
             order: 40,
             title: function () { return '多Agent分工面板' },
-            description: function () { return '查看评审分工表、子 Agent 实时状态与共享进度' },
+            description: function () { return usageText('guide') },
           }],
         })
       })
@@ -1243,6 +1430,12 @@ window.__ModuleLoader__.load({
       parseTableRows: parseTableRows,
       parseTableLine: parseTableLine,
       flattenSubagents: flattenSubagents,
+      boardPlan: boardPlan,
+      rowStatus: rowStatus,
+      formatTokens: formatTokens,
+      modelLines: modelLines,
+      defaultCopy: defaultCopy,
+      taskUsageCard: taskUsageCard,
       toneOfStatus: toneOfStatus,
       describeMode: describeMode,
       subStatusOf: subStatusOf,

@@ -17,6 +17,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
+import { ROUTE_CONTEXT_NAME, tokenTotal, usageProjection } from './lib/usage.js'
 import {
   isPureResumeText,
   isRestorableRecord,
@@ -29,10 +30,9 @@ import {
 } from './lib/resume.js'
 
 export const name = 'better-agents-collaboration'
-export const inject = ['agents', 'llm', 'systemPrompt']
+export const inject = ['agents', 'llm', 'systemPrompt', 'sessionProjections']
 
 const LOG_PREFIX = '[dsh-Better-Agents-Collaboration]'
-const ROUTE_CONTEXT_NAME = 'better-agents-collaboration:route'
 // 续接指令（继续/接着/接续…）不再列入默认跳过规则：它们由断点续接恢复逻辑优先接管，
 // 不存在可恢复路由时才落入本规则/常规评审。
 const DEFAULT_SKIP_PATTERNS = '^(hi|hello|hey|你好|您好|嗨|在吗|谢谢|感谢|多谢|thanks|thank you|thx|ok|okay|好的|好|嗯|嗯嗯|行|可以|收到|明白|了解)[!！。.~～,，?？\\s]*$'
@@ -148,7 +148,8 @@ function collectText(messages) {
 
 // ────────────────────────────── 插件入口 ──────────────────────────────
 
-export function apply(ctx, config = {}) {
+export async function apply(ctx, config = {}) {
+  if (ctx.sessionProjections) await ctx.sessionProjections.register(usageProjection)
   const state = {
     catalog: { at: 0, list: [] },
     reviewedIds: new Set(),
@@ -447,7 +448,7 @@ export function apply(ctx, config = {}) {
     return lines.join('\n')
   }
 
-  async function callReviewer({ agent, signal: agentSignal, timeoutMs, text, selection, roles, historyText }) {
+  async function callReviewer({ agent, signal: agentSignal, timeoutMs, text, selection, roles, historyText, review }) {
     const target = roles.review
     if (!target?.provider || !target?.model) throw new Error('未找到可用于评审的模型')
     const system = reviewerSystemPrompt()
@@ -477,7 +478,11 @@ export function apply(ctx, config = {}) {
         finishKind = chunk.reason?.kind ?? chunk.kind ?? null
         failure = chunk.reason?.failure ?? chunk.failure ?? null
       }
-      else if (chunk.type === 'usage') usageInfo = chunk.usage ?? null
+      else if (chunk.type === 'usage') {
+        usageInfo = chunk.usage ?? null
+        // usage 是一次调用的快照，后到的有效值覆盖前值，解析失败也保留已花用量。
+        review.total = tokenTotal(usageInfo) ?? review.total
+      }
     }
     if (finishKind && finishKind !== 'stop' && finishKind !== 'tool-calls' && finishKind !== 'max-tokens') {
       if (finishKind === 'aborted' && combined.aborted) {
@@ -568,7 +573,8 @@ export function apply(ctx, config = {}) {
       '',
       '1. 读取上方插件路由记录中的 reason 与 plan，结合实际情况拆分工作（可微调建议分工）。',
     ]
-    if (verdict.plan.length) lines.push('   建议分工：', ...planLines(verdict.plan))
+    if (verdict.plan.length) lines.push('   建议分工：', ...planLines(verdict.plan),
+      '   按表分派时，subagent 的 description 写成「[分工N] 角色名」（N 为表中序号，如 [分工2] 测试员），供侧栏关联用量。新增分工不加编号。')
     if (progressPath) {
       lines.push(
         `2. 共享进度文件（绝对路径）：${progressPath}`,
@@ -850,12 +856,14 @@ async function handlePreStep(payload, base) {
 
     let verdict = null
     let reviewError = null
+    const review = { model: configuredLabel(roles?.review) || '', total: null }
+    const reviewedRecord = extra => makeRouteRecord({ ...extra, review })
     if (!roles) {
       reviewError = new Error('无法解析评审所需模型')
     } else {
       try {
         const historyText = buildHistoryForReview(session, claimed, previous)
-        const raw = await callReviewer({ agent, signal: payload.signal, timeoutMs, text, selection, roles, historyText })
+        const raw = await callReviewer({ agent, signal: payload.signal, timeoutMs, text, selection, roles, historyText, review })
         verdict = parseVerdict(raw)
       } catch (err) {
         reviewError = err
@@ -864,7 +872,7 @@ async function handlePreStep(payload, base) {
 
     if (reviewError || !verdict) {
       const message = String(reviewError?.message || reviewError || '未知错误')
-      const record = makeRouteRecord({
+      const record = reviewedRecord({
         mode,
         status: 'failed',
         error: clip(message, 300),
@@ -881,7 +889,7 @@ async function handlePreStep(payload, base) {
     if (mode === 'advice') {
       const suggested = verdict.level === 'L1' ? roles.worker : verdict.level === 'L2' ? roles.orchestrator : null
       const configured = suggested?.provider && suggested?.model ? suggested : null
-      const record = makeRouteRecord({
+      const record = reviewedRecord({
         mode,
         status: 'ok',
         level: verdict.level,
@@ -899,7 +907,7 @@ async function handlePreStep(payload, base) {
     }
 
     if (verdict.level === 'L0') {
-      const record = makeRouteRecord({
+      const record = reviewedRecord({
         mode,
         status: 'ok',
         level: verdict.level,
@@ -914,7 +922,7 @@ async function handlePreStep(payload, base) {
     const target = verdict.level === 'L1' ? roles.worker : roles.orchestrator
     const roleName = verdict.level === 'L1' ? '工作模型' : '编排模型'
     if (!target?.provider || !target?.model) {
-      const record = makeRouteRecord({
+      const record = reviewedRecord({
         mode,
         status: 'no-target',
         level: verdict.level,
@@ -957,7 +965,7 @@ async function handlePreStep(payload, base) {
       progressPath,
       maxSubagents: getNum('maxSubagents', 4),
     })
-    const record = makeRouteRecord({
+    const record = reviewedRecord({
       mode,
       status: 'ok',
       level: verdict.level,

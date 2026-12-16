@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![DeepSeek Harness](https://img.shields.io/badge/DeepSeek%20Harness-0.3.0--rc.2-1f6feb)
-![Version](https://img.shields.io/badge/version-v1.2.0-success)
+![Version](https://img.shields.io/badge/version-v1.3.0-success)
 [![GitHub](https://img.shields.io/badge/GitHub-Longqi789%2Fdsh--Better--Agents--Collaboration-181717?logo=github)](https://github.com/Longqi789/dsh-Better-Agents-Collaboration)
 
 > 让 DeepSeek Harness Desktop 的多 Agent 协作从「不主动、不明显」变成「每个任务先评审并及时调用」。
@@ -43,6 +43,7 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 - **只读评审结果卡**：对话中以独立卡片显示是否选择多 Agent、评审理由、实际/建议执行模型；L2 另显示建议分工、子 Agent 建议工作模型与共享进度文件路径。卡片不追加 `role=user` 的结论或指令，不承担输入、发送、切换模型或启动子 Agent 等操作。
 - **共享进度**：L2 任务在会话工作目录下创建 `progressFile`（默认 `.agent-team/PROGRESS.md`），含分工表、产物索引、进度区；`autoLog=true` 时自动记录每个子 Agent 的启动、结束状态与最后摘要。
 - **右侧边栏分工面板**：右侧边栏引导页新增「多Agent分工面板」入口，集中展示评审分工表、子 Agent 实时状态（运行中 / 等待启动 / 已结束）、产物索引与进度区；每 4 秒自动刷新，支持手动刷新、嵌套子 Agent 与空态提示。
+- **模型与 Token 用量**：分工面板顶部按「评审 / 编排（或主会话）」分列实际执行的模型与累计 Token 消耗（含缓存输入与输出，以「Token / 万 Token」展示，不做金额换算、不发起额外计费查询）；每个分工名称下方以小字显示该分工实际使用的模型，完成后显示其累计 Token；数据来自 DSH 会话事件（`assistant/message` 的 usage），子 Agent 按子会话独立累计，并行完成顺序不同也不会串账。
 - **中英文元数据与图标**：`locale/zh.json`、`locale/en.json`、`icon.svg`。
 
 ## 环境要求与兼容性
@@ -113,7 +114,7 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
    - `L1 · 单干`：由工作模型单干（换用模型时显示切换来源/目标）；
    - `L2 · 多 Agent 协作`：启用多 Agent，展示编排模型、理由（及响应中的分工建议）、建议工作模型与共享进度文件。
 3. 打开工作目录下的 `.agent-team/PROGRESS.md` 查看分工表、产物索引与子 Agent 自动记录。
-4. 打开右侧边栏 →「多Agent分工面板」：查看解析后的分工表、子 Agent 实时状态（每 4 秒刷新，也可手动刷新）与产物索引；进度区展示原始追加记录。
+4. 打开右侧边栏 →「多Agent分工面板」：查看解析后的分工表、子 Agent 实时状态（每 4 秒刷新，也可手动刷新）与产物索引；面板顶部的「任务用量」卡分列评审与编排（或主会话）的模型与 Token 消耗，分工行下方显示各分工的模型与用量；进度区展示原始追加记录。
 5. 如需固定模型：进入 `设置 → 多Agent协作增强`，为评审 / 编排 / 工作分别选择 provider 与模型后保存。
 
 > 说明：`model.select` 是 DSH 的会话级持久选择（原生 `model/selection` 事件），会显示 DSH 自带的 `[model changed: ...]` 提示；后续轮次沿用该选择，直到你手动换模型或下一次路由再次切换。
@@ -196,9 +197,10 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 |---|---|
 | `index.mjs` | Host 半侧（纯 ESM）：`Config`、评审调用、路由决策、重投调度、模型解析、动态路由上下文、进度文件、subagent 日志 |
 | `lib/resume.js` | 断点续接纯逻辑（无 DSH 依赖）：续接指令识别、可恢复记录判定、历史路由扫描、评审历史上下文、route-state 文件读写 |
+| `lib/usage.js` | 用量统计纯逻辑：`usageProjection`（DSH `sessionProjections` 投影定义，按会话事件累计评审 / 编排 / 子 Agent 模型与 Token）与 `tokenTotal` 口径 |
 | `client.js` | 浏览器半侧：`window.__ModuleLoader__.load` lazy-CJS 工厂，注册只读评审结果卡、`settings.section` 设置页与右侧边栏「多Agent分工面板」（仅依赖 `react`） |
-| `test/host.test.mjs` / `test/client.test.mjs` / `test/resume.test.mjs` | 使用 `node:test` 的离线回归测试；Host 使用假 ctx/agent/llm，Client 使用极简 React/slot 仿真，resume 为纯函数单测 |
-| `package.json` / `pnpm-lock.yaml` | 包清单与依赖锁定（`@deepseek-ai/schemastery`） |
+| `test/host.test.mjs` / `test/client.test.mjs` / `test/resume.test.mjs` / `test/usage.test.mjs` | 使用 `node:test` 的离线回归测试；Host 使用假 ctx/agent/llm，Client 使用极简 React/slot 仿真，resume 与 usage 为纯函数单测 |
+| `package.json` / `pnpm-lock.yaml` | 包清单与依赖锁定（`@deepseek-ai/schemastery`、`zod`） |
 | `cordis.patch.yml` | bundle 声明：`insert` 一行 `dsh-Better-Agents-Collaboration` |
 | `icon.svg` | 插件图标（中心编排节点 + 三个子节点） |
 | `locale/zh.json` / `locale/en.json` | 插件详情元数据（标题 / 描述 / 详情） |
@@ -216,6 +218,7 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 - **切模型只在目标角色模型与当前会话模型不同时发生**，且选择是会话级持久的（见「快速上手」说明）。
 - **断点续接的跨重启恢复依赖 `.agent-team/route-state.json`**：仅 L1/L2 且 auto 模式的路由会落盘；会话没有可用工作目录时不写文件（同进程内恢复不受影响）。历史兜底扫描依赖运行时把路由上下文写入会话消息，个别版本可能不含该内容，属可接受的降级。
 - **侧边栏分工面板的数据来源**：分工表 / 产物索引 / 进度区来自当前会话工作目录下的 `progressFile`（最多显示前 400 行，每 4 秒轮询一次，可点「刷新」）；子 Agent 实时状态来自浏览器端 `useSessions` 中的 `subagentCatalog` 投影与会话运行状态。面板按 Markdown 标题关键词与表格解析进度文件，手工改写成非标准格式的内容可能只显示在进度区。
+- **用量统计的数据来源与边界**：模型与 Token 来自 DSH 会话事件的 `assistant/message`（`message.source` 与 `usage`），由 Host 侧 `sessionProjections` 投影按会话累计后经 `useProjection` 推到面板；不发起额外网络或计费请求。v1.2.0 之前的历史任务没有评审用量记录，显示「用量未上报」而非 0；被中断的回复按已上报部分累计；子 Agent 未上报用量的回复只标记缺失。分工行的模型归属按「[分工N] 角色名」严格匹配（编排指令已要求这样命名子 Agent），无法唯一关联时显示「未关联，见下方子 Agent」，不会猜测归属；外部/一次性子 Agent 或旧版本历史按实际可见数据展示。父会话用量读取失败时显示重试提示。
 - **界面与端到端验证程度**：v1.0.0 的历史实测已完成 L0/L1/L2 评审、模型切换、子 Agent 委派、进度文件与 fail-open；当时设置页、侧边栏分工面板及更新后的路由结论的桌面端视觉验收受 CUA `getApp` 超时限制。v1.01 已用 `node --test test/host.test.mjs test/client.test.mjs` 验证 18 项 Host/Client 回归测试全部通过，并在真实 DSH Desktop 中热重载为 `enabled: true`、`fiberPhase: active`；新结果卡的真实桌面端视觉与交互走查仍未完成，见 [docs/DETAIL.md](docs/DETAIL.md) 第 13 节。如果遇到界面或行为异常，请带 DSH 版本与复现步骤反馈。
 - 本插件使用非公开稳定性承诺的 DSH 插件接口（`agent/pre-step` waterfall、`systemPrompt.context`、`uiConversation` 事件定义、`conversation.chat.node` 插槽、`configForms`、`settings.section`、`window.__ModuleLoader__` 等），DSH 升级后可能需要适配。
 
@@ -231,4 +234,4 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 
 ## 版本记录
 
-详见 [CHANGELOG.md](CHANGELOG.md)。当前版本：`v1.2.0`（2026-12-16）。
+详见 [CHANGELOG.md](CHANGELOG.md)。当前版本：`v1.3.0`（2026-12-16）。

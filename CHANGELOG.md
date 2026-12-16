@@ -2,6 +2,22 @@
 
 本文件记录 dsh-Better-Agents-Collaboration 的版本变更（Markdown 链接在 GitHub 上自动渲染）。
 
+## [1.3.0] - 2026-12-16
+
+### 新增
+
+- **侧边栏模型与 Token 用量**：右侧「多Agent分工面板」新增「任务用量」卡，把评审（含断点续接时的原评审）与编排（或主会话）的 Token 消耗分开统计并分列展示；每个分工名称下方以小字显示该分工实际使用的模型，完成后显示其累计 Token 消耗。以「Token / 万 Token」展示（万 Token 保留两位小数），不做金额换算、不发起额外计费查询。
+  - 数据来源：Host 侧新增 `lib/usage.js` 的 DSH `sessionProjections` 投影 `betterAgentsUsage`，按会话事件（`assistant/message` 的 `message.source` 与 `usage`、`request/context`、`subagent/catalog`、`turn/end`）累计；浏览器经 `useProjection` 读取，父会话与子 Agent 用量独立累计，并行完成顺序不同不串账。
+  - 统计口径：优先渠道上报的 `totalTokens`，否则按未缓存输入 + 缓存读 + 缓存写 + 输出合计，推理量不重复计；旧任务缺评审用量显示「用量未上报」。
+  - 分工归属：L2 编排指令新增要求——按表分派时子 Agent 的 description 写成「[分工N] 角色名」；面板按该前缀与角色名严格匹配，无法唯一关联的子 Agent 标「未关联，见下方子 Agent」，不猜测归属。
+  - 容错：父会话用量读取失败显示「用量暂不可用，点击刷新重试」；断点续接的用量沿用中断前统计，不重复计费。
+- **新增 `lib/usage.js`**：纯逻辑模块（投影定义、`tokenTotal` 口径），可独立单元测试；`package.json` 新增 `zod@4.6.6` 依赖（与 DSH 会话投影校验库一致）。
+
+### 验证
+
+- 离线回归：`node --test --test-isolation=none test/host.test.mjs test/client.test.mjs test/resume.test.mjs test/usage.test.mjs` **40 项全部通过**（0 fail、0 cancelled）。
+- 新增用例覆盖：`tokenTotal` 口径（缓存分量、总量优先、缺项）、根会话建任务/累计/同 seq 与同 childId 去重、子会话独立累计与缺失标记、续接沿用上一轮统计、新任务重置但保留上一轮、无路由快照停账、旧序号不回退。
+
 ## [1.2.0] - 2026-12-16
 
 ### 新增
