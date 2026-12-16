@@ -292,15 +292,133 @@ export async function apply(ctx, config = {}) {
     return routeStatePathFor(progressPathForCwd(cwd))
   }
 
+  // ───────── 已有进度文件同步（会话切换/续接时重建分工表） ─────────
+  const PROGRESS_MARKER = 'dsh-Better-Agents-Collaboration'
+
+  function metaValueOf(lines, key) {
+    for (const line of lines) {
+      const m = /^\s*[-*]\s*([^：:]+)[：:]\s*(.*)$/.exec(line)
+      if (m && m[1].trim() === key) return m[2].trim()
+    }
+    return ''
+  }
+
+  function setMetaLine(lines, key, value) {
+    if (value == null || value === '') return false
+    const v = String(value)
+    for (let i = 0; i < lines.length; i++) {
+      const m = /^(\s*[-*]\s*)([^：:]+)([：:]\s*)(.*)$/.exec(lines[i])
+      if (m && m[2].trim() === key) {
+        const next = m[1] + key + m[3] + v
+        if (lines[i] === next) return false
+        lines[i] = next
+        return true
+      }
+    }
+    // 缺少对应 meta 行时插到第一个二级标题之前，保持信息区完整。
+    const item = `- ${key}：${v}`
+    const anchor = lines.findIndex((l) => /^\s{0,3}##\s/.test(l))
+    if (anchor >= 0) lines.splice(anchor, 0, item)
+    else lines.push(item)
+    return true
+  }
+
+  function splitTableLine(line) {
+    const s = String(line).trim()
+    if (!s || s[0] !== '|') return null
+    const body = s.replace(/^\|/, '').replace(/\|$/, '')
+    const cells = body.split('|').map((c) => c.trim())
+    const isSep = cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c.replace(/\s+/g, '')))
+    return { cells, isSep }
+  }
+
+  // 定位「分工表」标题起、下一个二级标题止的表格区域与数据行。
+  function progressTableSection(lines) {
+    let start = -1
+    for (let i = 0; i < lines.length; i++) {
+      const hm = /^\s{0,3}##\s+(.+?)\s*$/.exec(lines[i])
+      if (hm && hm[1].includes('分工')) { start = i; break }
+    }
+    if (start < 0) return { start: -1, end: -1, rows: [] }
+    let end = lines.length
+    for (let i = start + 1; i < lines.length; i++) {
+      if (/^\s{0,3}##\s+/.test(lines[i])) { end = i; break }
+    }
+    const rows = []
+    let seenSep = false
+    for (let i = start + 1; i < end; i++) {
+      const parsed = splitTableLine(lines[i])
+      if (!parsed) continue
+      if (parsed.isSep) { seenSep = true; continue }
+      if (!seenSep) continue // 表头行
+      rows.push(parsed.cells)
+    }
+    return { start, end, rows }
+  }
+
+  function syncExistingProgressFile(file, info, plan) {
+    try {
+      const raw = fs.readFileSync(file, 'utf8')
+      if (!raw.includes(PROGRESS_MARKER)) return true
+      const norm = raw.replace(/\r\n?/g, '\n')
+      const lines = norm.split('\n')
+      const sid = String(info.sessionId || '')
+      const oldSid = metaValueOf(lines, '会话 ID')
+      // 同一会话内续接保留各分工已写状态；跨会话/无法判定时按当前分工重建为「进行中」。
+      const sameTask = !sid || oldSid === '-' || !oldSid || oldSid === sid
+
+      let changed = false
+      const setMeta = (key, value) => { if (setMetaLine(lines, key, value)) changed = true }
+      if (sid) setMeta('会话 ID', sid)
+      if (info.orchestrator) setMeta('主编排模型', info.orchestrator)
+      if (info.worker) setMeta('建议子 Agent 工作模型', info.worker)
+      if (info.taskSummary) setMeta('任务摘要', clip(oneLine(info.taskSummary), 180))
+
+      const section = progressTableSection(lines)
+      const statuses = new Map()
+      if (sameTask) {
+        for (const cells of section.rows) {
+          const key = mdCell(cells[1] || '') + '\u0000' + mdCell(cells[2] || '')
+          statuses.set(key, cells[3] || '进行中')
+        }
+      }
+      const table = [
+        '| # | 角色 | 子任务 | 状态 |',
+        '|---|------|--------|------|',
+        ...plan.map((p, i) => {
+          const role = mdCell(p.role || '子 Agent')
+          const task = mdCell(p.task || '')
+          const saved = sameTask ? statuses.get(role + '\u0000' + task) : ''
+          return `| ${i + 1} | ${role} | ${task} | ${saved || '进行中'} |`
+        }),
+      ]
+      if (section.start >= 0) {
+        lines.splice(section.start + 1, section.end - section.start - 1, ...table)
+      } else {
+        const anchor = lines.findIndex((l) => /^\s{0,3}##\s/.test(l))
+        const block = ['', '## 一、分工表', '', ...table]
+        if (anchor >= 0) lines.splice(anchor, 0, ...block)
+        else lines.push(...block)
+      }
+      if (changed || norm !== lines.join('\n')) fs.writeFileSync(file, lines.join('\n'), 'utf8')
+      return true
+    } catch (err) {
+      debug(`同步进度文件失败（${file || '未知路径'}）：${err?.message || err}`)
+      return false
+    }
+  }
+
   function ensureProgressFile(file, info = {}) {
     try {
       if (!file) return false
-      if (fs.existsSync(file)) return true
+      const plan = Array.isArray(info.plan) && info.plan.length ? info.plan : null
+      if (fs.existsSync(file)) {
+        if (!plan) return true
+        return syncExistingProgressFile(file, info, plan)
+      }
       fs.mkdirSync(path.dirname(file), { recursive: true })
-      const plan = Array.isArray(info.plan) && info.plan.length
-        ? info.plan
-        : [{ role: '编排者', task: '主任务统筹、分派子任务与验收收尾' }]
-      const rows = plan.map((p, i) => `| ${i + 1} | ${mdCell(p.role || '子 Agent')} | ${mdCell(p.task || '')} | ⏳ 待开始 |`).join('\n')
+      const rows = (plan || [{ role: '编排者', task: '主任务统筹、分派子任务与验收收尾' }])
+        .map((p, i) => `| ${i + 1} | ${mdCell(p.role || '子 Agent')} | ${mdCell(p.task || '')} | 进行中 |`).join('\n')
       const content = [
         '# 多 Agent 协作进度',
         '',

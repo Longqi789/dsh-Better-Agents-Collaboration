@@ -362,3 +362,89 @@ test('客户端 apply 注册 uiConversation 事件定义和 chat node 渲染器�
   assert.ok(disposers.length >= 4)
   for (const dispose of disposers) assert.doesNotThrow(() => dispose())
 })
+
+// ───────── 分工面板状态映射（v1.3.1） ─────────
+
+const PROGRESS_TEXT = [
+  '# 多 Agent 协作进度',
+  '',
+  '> 本文件由 dsh-Better-Agents-Collaboration 插件初始化，供主 Agent 与子 Agent 共享进度与产物索引。',
+  '',
+  '- 会话 ID：other-session',
+  '- 创建时间：2026-12-16T00:00:00.000Z',
+  '- 主编排模型：orgp/orchestrator-model',
+  '- 建议子 Agent 工作模型：workp/worker-model',
+  '- 任务摘要：测试任务',
+  '',
+  '## 一、分工表',
+  '',
+  '| # | 角色 | 子任务 | 状态 |',
+  '|---|------|--------|------|',
+  '| 1 | 架构师 | 设计模块 | 已完成 |',
+  '| 2 | 验收者 | 跑回归 | 进行中 |',
+  '',
+  '## 二、产物索引',
+  '',
+  '| 产物 | 路径 | 负责角色 | 状态 |',
+  '|------|------|----------|------|',
+  '| 设计文档 | docs/design.md | 架构师 | 已完成 |',
+  '',
+  '## 三、进度区（追加记录）',
+  '',
+  '- 架构师：设计完成',
+].join('\n')
+
+test('分工表状态：已分派未完成→蓝色「进行中」，已完成→绿色，未分派→待分派', () => {
+  const t = api.defaultCopy
+  const assignedEmpty = api.rowStatus({ agents: [], status: '', assigned: true, unassigned: false }, t)
+  assert.equal(assignedEmpty.text, '进行中')
+  assert.equal(assignedEmpty.tone, 'brand')
+  const assignedPending = api.rowStatus({ agents: [], status: '⏳ 待开始', assigned: true }, t)
+  assert.equal(assignedPending.text, '进行中')
+  assert.equal(assignedPending.tone, 'brand')
+  const done = api.rowStatus({ agents: [], status: '已完成', assigned: true }, t)
+  assert.equal(done.text, '已完成')
+  assert.equal(done.tone, 'success')
+  const failed = api.rowStatus({ agents: [], status: '阻塞：缺少设计文档', assigned: true }, t)
+  assert.equal(failed.tone, 'danger')
+  const unassignedRow = api.rowStatus({ agents: [], status: '', assigned: false }, t)
+  assert.equal(unassignedRow.text, '待分派')
+  assert.equal(unassignedRow.tone, 'neutral')
+  const withAgent = api.rowStatus({ agents: [{ running: true }], status: '', assigned: true }, t)
+  assert.equal(withAgent.text, '运行中')
+  assert.equal(withAgent.tone, 'brand')
+})
+
+test('boardPlan：当前分工行带 assigned；跨会话不合并文件状态，同会话按角色+任务合并', () => {
+  const task = { kind: 'task', plan: [{ role: '架构师', task: '设计模块' }, { role: '验收者', task: '跑回归' }], childIds: [] }
+  const cross = api.parseProgress(PROGRESS_TEXT)
+  const rowsCross = api.boardPlan(task, cross, 'current-session', [])
+  assert.equal(rowsCross.length, 2)
+  assert.equal(rowsCross[0].assigned, true)
+  assert.equal(rowsCross[0].status, '', '跨会话不合并文件状态')
+  assert.equal(rowsCross[1].status, '')
+  const stCross = api.rowStatus(rowsCross[0], api.defaultCopy)
+  assert.equal(stCross.text, '进行中')
+  assert.equal(stCross.tone, 'brand')
+
+  const same = api.parseProgress(PROGRESS_TEXT.replace('other-session', 'current-session'))
+  const rowsSame = api.boardPlan(task, same, 'current-session', [])
+  assert.equal(rowsSame[0].status, '已完成')
+  assert.equal(rowsSame[1].status, '进行中')
+  const stSame = api.rowStatus(rowsSame[0], api.defaultCopy)
+  assert.equal(stSame.text, '已完成')
+  assert.equal(stSame.tone, 'success')
+
+  const fileRows = api.boardPlan(null, same, 'current-session', [])
+  assert.equal(fileRows.length, 2)
+  assert.equal(fileRows[0].assigned, false)
+  const stFile = api.rowStatus(fileRows[0], api.defaultCopy)
+  assert.equal(stFile.text, '已完成')
+  assert.equal(stFile.tone, 'success')
+
+  const pendingText = same.text ? '' : PROGRESS_TEXT.replace('other-session', 'current-session')
+    .replace('| 1 | 架构师 | 设计模块 | 已完成 |', '| 1 | 架构师 | 设计模块 | ⏳ 待开始 |')
+  const rowsPlaceholder = api.boardPlan(null, api.parseProgress(pendingText), 'current-session', [])
+  const stPlaceholder = api.rowStatus(rowsPlaceholder[0], api.defaultCopy)
+  assert.equal(stPlaceholder.text, '待分派', '占位状态不冒充进展')
+})

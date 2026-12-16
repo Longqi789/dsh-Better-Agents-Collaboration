@@ -733,3 +733,60 @@ test('纯续接指令带新内容（如「继续帮我写」）不误走快速�
   assert.equal(rec.level, 'L0')
   assert.notEqual(rec.resumed, true)
 })
+
+test('进度文件已存在时：跨会话发布新分工按当前路由重建分工表（进行中），产物索引与进度区保留', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-sync-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({ cwd: tmp, scripts: [l2] })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent('s-old')
+  await h.run(h.payload(agent, '请团队并行梳理、实现并验收这个多模块改动'))
+  const file = path.join(tmp, '.agent-team', 'PROGRESS.md')
+  let text = fs.readFileSync(file, 'utf8')
+  assert.match(text, /会话 ID：s-old/)
+  assert.match(text, /\| 1 \| 架构师 \| [^|]* \| 进行中 \|/, '初始化即进行中')
+
+  // 模拟子 Agent 在旧任务里改状态、补产物与进度记录
+  text = text
+    .replace(/\| 1 \| 架构师 \| [^|]* \| [^|]* \|/, '| 1 | 架构师 | 梳理模块边界与实施顺序 | 已完成 |')
+    .replace('| （待主 Agent 补充） | | | |', '| 设计文档 | docs/design.md | 架构师 | 已完成 |')
+    + '\n- 架构师：模块边界设计完成\n'
+  fs.writeFileSync(file, text, 'utf8')
+
+  // 新会话在同一工作目录发布新的 L2 路由 → 同步已有文件
+  const h2 = makeHarness({ cwd: tmp, scripts: [l2] })
+  t.after(() => h2.dispose())
+  const agent2 = h2.makeAgent('s-new')
+  await h2.run(h2.payload(agent2, '请团队并行梳理、实现并验收这个多模块改动'))
+  const updated = fs.readFileSync(file, 'utf8')
+  assert.match(updated, /会话 ID：s-new/)
+  assert.doesNotMatch(updated, /会话 ID：s-old/)
+  assert.match(updated, /\| 1 \| 架构师 \| 梳理模块边界与实施顺序 \| 进行中 \|/, '跨会话不得沿用旧状态，重建为进行中')
+  assert.match(updated, /\| 2 \| 验收者 \| 复核实现并运行回归测试 \| 进行中 \|/)
+  assert.doesNotMatch(updated, /\| 1 \| 架构师 \| 梳理模块边界与实施顺序 \| 已完成 \|/)
+  assert.match(updated, /设计文档/, '产物索引保留')
+  assert.match(updated, /架构师：模块边界设计完成/, '进度区保留')
+})
+
+test('同会话续接：保留子 Agent 已写状态，不重置为进行中', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-keep-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({
+    cwd: tmp,
+    mainProvider: 'orgp', mainModel: 'orchestrator-model',
+    scripts: [l2],
+  })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent('s-keep')
+  await h.run(h.payload(agent, '请团队并行梳理、实现并验收这个多模块改动'))
+  const file = path.join(tmp, '.agent-team', 'PROGRESS.md')
+  let text = fs.readFileSync(file, 'utf8')
+  text = text.replace(/\| 2 \| 验收者 \| [^|]* \| [^|]* \|/, '| 2 | 验收者 | 复核实现并运行回归测试 | 已完成 |')
+  fs.writeFileSync(file, text, 'utf8')
+
+  await h.run(h.payload(agent, '继续任务'))
+  const updated = fs.readFileSync(file, 'utf8')
+  assert.match(updated, /会话 ID：s-keep/)
+  assert.match(updated, /\| 1 \| 架构师 \| 梳理模块边界与实施顺序 \| 进行中 \|/)
+  assert.match(updated, /\| 2 \| 验收者 \| 复核实现并运行回归测试 \| 已完成 \|/, '同会话续接保留已完成状态')
+})
