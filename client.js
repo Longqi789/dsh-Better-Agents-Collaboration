@@ -27,6 +27,44 @@ window.__ModuleLoader__.load({
     // 手动刷新反馈节奏：「刷新中…」至少停留 0.9 秒，之后显示「刷新完毕」1.5 秒再恢复，避免一闪而过。
     var REFRESH_MIN_BUSY_MS = 900
     var REFRESH_DONE_MS = 1500
+    // 刷新三态状态机（纯逻辑，供组件与离线测试共用）：
+    // - start()：idle/done → busy 并记录手动起点；已 busy 返回 false（防重入）。
+    // - finish()：读取结束统一走这里。有手动起点 → busy 至少可见 minBusyMs，随后 done 停留 doneMs 再回 idle；
+    //   无手动起点 → 无条件回落 idle（任何路径误置 busy 都能自愈，杜绝卡死）。
+    // - dispose()：清理未决计时器，卸载后状态不再变化。
+    function createRefreshMachine(setPhase, opts) {
+      var o = opts || {}
+      var minBusyMs = (typeof o.minBusyMs === 'number' && isFinite(o.minBusyMs)) ? o.minBusyMs : REFRESH_MIN_BUSY_MS
+      var doneMs = (typeof o.doneMs === 'number' && isFinite(o.doneMs)) ? o.doneMs : REFRESH_DONE_MS
+      var box = { current: 'idle' }
+      var timers = { busy: null, done: null }
+      var manualStartedAt = 0
+      function setBoth(next) { box.current = next; setPhase(next) }
+      function clearTimers() {
+        if (timers.busy) { clearTimeout(timers.busy); timers.busy = null }
+        if (timers.done) { clearTimeout(timers.done); timers.done = null }
+      }
+      function start() {
+        if (box.current === 'busy') return false
+        clearTimers()
+        manualStartedAt = Date.now()
+        setBoth('busy')
+        return true
+      }
+      function finish() {
+        if (!manualStartedAt) { clearTimers(); if (box.current === 'busy') setBoth('idle'); return }
+        clearTimers()
+        var elapsed = Date.now() - manualStartedAt
+        timers.busy = setTimeout(function () {
+          timers.busy = null
+          manualStartedAt = 0
+          setBoth('done')
+          timers.done = setTimeout(function () { timers.done = null; setBoth('idle') }, doneMs)
+        }, Math.max(0, minBusyMs - elapsed))
+      }
+      function dispose() { clearTimers() }
+      return { box: box, start: start, finish: finish, dispose: dispose }
+    }
     var USAGE_KEY = 'betterAgentsUsage'
     var USAGE_NS = NS + '.usage'
     var USAGE_COPY = {
@@ -1117,42 +1155,19 @@ window.__ModuleLoader__.load({
       var tickState = React.useState(0)
       var tick = tickState[0]
       var setTick = tickState[1]
-      // 刷新反馈三态：idle → busy（「刷新中…」）→ done（「刷新完毕」）→ idle。仅手动刷新走完整节奏。
+      // 刷新反馈三态：idle → busy（「刷新中…」）→ done（「刷新完毕」）→ idle。状态机本体见
+      // createRefreshMachine（顶层纯函数）；busy 只由手动点击进入，初始加载与自动轮询不置 busy。
+      // 之前把「置 busy 后如何收尾」的判断放在渲染闭包的 phase 上：初始加载置 busy 后，读取回调
+      // 拿到的是旧渲染的 phase('idle')，finishRefresh 提前返回，按钮从此永远卡在「刷新中…」且被
+      // 禁用（每次挂载/重启都重复同一序列）。现改为机器内部 box 镜像，跨闭包读到的始终是最新值。
       var phaseState = React.useState('idle')
       var phase = phaseState[0]
       var setPhase = phaseState[1]
-      // unmounted 只在组件真正卸载时置位（由下方 [] 依赖的 effect 负责）。之前把置位挂在
-      // [tick] 依赖的读取 effect 清理里，手动刷新一触发依赖变化就把它置 false 且无人复位，
-      // 后续计时器全部不落地 → 按钮永远卡在「刷新中…」。
-      var unmounted = false
-      var busyTimer = null
-      var doneTimer = null
-      var manualStartedAt = 0
-      React.useEffect(function () { return function () { unmounted = true; clearRefreshTimers() } }, [])
-      function clearRefreshTimers() {
-        if (busyTimer) { clearTimeout(busyTimer); busyTimer = null }
-        if (doneTimer) { clearTimeout(doneTimer); doneTimer = null }
-      }
+      var machine = React.useMemo(function () { return createRefreshMachine(setPhase) }, [])
+      React.useEffect(function () { return function () { machine.dispose() } }, [])
       function startManualRefresh() {
-        if (phase === 'busy') return
-        clearRefreshTimers()
-        manualStartedAt = Date.now()
-        setPhase('busy')
+        if (!machine.start()) return
         setTick(function (n) { return n + 1 })
-      }
-      // 手动刷新读取结束：保证「刷新中…」可见至少 REFRESH_MIN_BUSY_MS，随后「刷新完毕」停留 REFRESH_DONE_MS 再恢复。
-      function finishRefresh() {
-        if (phase !== 'busy' && !manualStartedAt) return
-        clearRefreshTimers()
-        if (!manualStartedAt) { if (!unmounted) setPhase('idle'); return }
-        var elapsed = Date.now() - manualStartedAt
-        busyTimer = setTimeout(function () {
-          busyTimer = null
-          manualStartedAt = 0
-          if (unmounted) return
-          setPhase('done')
-          doneTimer = setTimeout(function () { doneTimer = null; if (!unmounted) setPhase('idle') }, REFRESH_DONE_MS)
-        }, Math.max(0, REFRESH_MIN_BUSY_MS - elapsed))
       }
 
       // 挂载/新子会话/手动刷新时补读缺少的投影；仍有缺量（用量未上报）时按面板节奏持续补读，
@@ -1189,30 +1204,29 @@ window.__ModuleLoader__.load({
         function load(initial) {
           var api = resolveFilesApi(props.pluginCtx)
           if (!api) {
-            if (alive) finishRefresh()
+            if (alive) machine.finish()
             if (alive) setFile(function (prev) { return Object.assign({}, prev, { status: 'error', error: '当前客户端未提供文件读取服务（remote.workspaceFiles 不可用）。' }) })
             return
           }
           if (!sessionId) {
-            if (alive) finishRefresh()
+            if (alive) machine.finish()
             if (alive) setFile(function (prev) { return Object.assign({}, prev, { status: 'error', error: '未找到当前会话，无法定位工作目录。' }) })
             return
           }
           if (initial && alive) {
-            if (phase !== 'busy') setPhase('busy')
             setFile(function (prev) { return Object.assign({}, prev, { status: prev.text ? prev.status : 'loading', error: '' }) })
           }
           var pending
           try {
             pending = Promise.resolve(api.read(sessionId, progressFile, { offset: 1, limit: PROGRESS_MAX_LINES }))
           } catch (err) {
-            if (alive) finishRefresh()
+            if (alive) machine.finish()
             if (alive) setFile(function (prev) { return Object.assign({}, prev, { status: 'error', error: String(err && err.message || err) }) })
             return
           }
           pending.then(function (res) {
             if (!alive) return
-            finishRefresh()
+            machine.finish()
             if (res && res.ok === false) {
               var e = res.error || {}
               var code = String(e.code || '')
@@ -1228,7 +1242,7 @@ window.__ModuleLoader__.load({
             setFile({ status: 'ready', text: String(v.text || ''), abs: String(v.absolutePath || ''), version: String(v.version || ''), error: '', at: Date.now(), truncated: v.eof === false })
           }, function (err) {
             if (!alive) return
-            finishRefresh()
+            machine.finish()
             setFile(function (prev) { return Object.assign({}, prev, { status: prev.text ? 'ready' : 'error', error: String(err && err.message || err), at: Date.now() }) })
           })
         }
@@ -1507,6 +1521,7 @@ window.__ModuleLoader__.load({
       flattenSubagents: flattenSubagents,
       boardPlan: boardPlan,
       rowStatus: rowStatus,
+      createRefreshMachine: createRefreshMachine,
       formatTokens: formatTokens,
       modelLines: modelLines,
       defaultCopy: defaultCopy,

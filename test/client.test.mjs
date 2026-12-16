@@ -463,3 +463,35 @@ test('刷新反馈：文案与节奏常量（刷新中至少 0.8s，随后刷新
   assert.ok(c.REFRESH_MIN_BUSY_MS >= 800, '「刷新中…」最短可见时长应 ≥ 0.8s，避免一闪而过')
   assert.ok(c.REFRESH_DONE_MS >= 1200, '「刷新完毕」停留时长应 ≥ 1.2s，保证可感知')
 })
+
+// ───────── 刷新状态机（v1.3.4） ─────────
+
+test('刷新状态机：busy→done→idle 全链路、防重入、无起点 finish 自愈、dispose 停止', async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  const calls = []
+  const m = api.createRefreshMachine((p) => calls.push(p), { minBusyMs: 5, doneMs: 5 })
+  assert.equal(m.box.current, 'idle')
+  assert.equal(m.start(), true)
+  assert.equal(m.box.current, 'busy')
+  assert.equal(m.start(), false, 'busy 期间重复 start 被拒绝（防重入）')
+  m.finish()
+  assert.equal(m.box.current, 'busy', '最短展示期内仍为 busy')
+  await sleep(10)
+  assert.equal(m.box.current, 'done')
+  await sleep(10)
+  assert.equal(m.box.current, 'idle')
+  assert.deepEqual(calls, ['busy', 'done', 'idle'])
+  // 卡死回归：任何路径误置 busy（无手动起点）时 finish 必须无条件回落 idle——
+  // v1.3.2/v1.3.3 的缺陷正是「初始加载置 busy 后读取回调拿旧 phase 提前返回，永不收尾」。
+  const m2 = api.createRefreshMachine((p) => calls.push(p), { minBusyMs: 5000, doneMs: 5000 })
+  m2.box.current = 'busy' // 模拟初始加载误置 busy（旧缺陷路径）
+  m2.finish()
+  assert.equal(m2.box.current, 'idle', '无手动起点的 finish 必须强制回落 idle')
+  // dispose 后未决计时器被清理，状态不再变化（防卸载后回调落地）。
+  const m3 = api.createRefreshMachine((p) => calls.push(p), { minBusyMs: 20, doneMs: 20 })
+  m3.start()
+  m3.finish()
+  m3.dispose()
+  await sleep(60)
+  assert.equal(m3.box.current, 'busy', 'dispose 后计时器不落地，状态不再变化')
+})

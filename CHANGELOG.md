@@ -2,6 +2,17 @@
 
 本文件记录 dsh-Better-Agents-Collaboration 的版本变更（Markdown 链接在 GitHub 上自动渲染）。
 
+## [1.3.4] - 2026-12-16
+
+### 修复
+
+- **刷新按钮卡死（根治）**：v1.3.3 只修了挂载标志的置位时机，但「初始加载置忙碌态 + 收尾判断读取渲染闭包里的旧 phase」仍然存在——初始加载把按钮置为「刷新中…」后，读取回调里的 phase 还是旧渲染的 idle，收尾提前返回，忙碌态永不落地；按钮被禁用（点击、右键均无反应），且每次挂载/重启 DSH 都重复同一序列。现将三态重构为纯状态机 `createRefreshMachine`：权威状态放在 box 镜像里（跨闭包读到的始终是最新值），忙碌态只由手动点击进入，初始加载与自动轮询不再置忙碌态，任何误置都会无条件回落 idle，从源头消除卡死。
+
+### 验证
+
+- 离线回归：`node --test test/host.test.mjs test/client.test.mjs test/resume.test.mjs test/usage.test.mjs` **46 项全部通过**（0 fail、0 cancelled）。
+- 新增用例：刷新状态机全链路（busy→done→idle）、防重入、无手动起点的 finish 自愈回落、dispose 后计时器不落地。
+
 ## [1.3.3] - 2026-12-16
 
 ### 修复
