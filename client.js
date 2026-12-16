@@ -715,7 +715,11 @@ window.__ModuleLoader__.load({
       var owner = parsed.meta['会话 ID']
       var sameSession = !owner || owner === '-' || owner === sessionId
       var filePlan = sameSession ? parsed.plan : []
-      var plan = task ? task.plan : filePlan
+      // 数据源修复：同一会话且共享进度文件里的「一、分工表」非空时，以文件分工表为准
+      // （主编排可能已改名/重排角色，路由记录里的 task.plan 与被派发子 Agent 的
+      // 「[分工N] 角色名」对不上，导致 roleIndex 匹配失败）；否则回落路由记录 task.plan。
+      // 跨会话（sameSession 假）filePlan 为空，保持 task.plan 不受影响。
+      var plan = task ? (filePlan.length ? filePlan : task.plan) : filePlan
       var rows = plan.map(function (p, i) {
         var saved = filePlan.find(function (r) { return r.role === p.role && r.task === p.task })
         return { index: p.index || String(i + 1), role: p.role, task: p.task, status: saved ? saved.status : '', agents: [], assigned: !!task }
@@ -1290,12 +1294,14 @@ window.__ModuleLoader__.load({
       var metaModel = parsed.meta['主编排模型']
       var metaWorker = parsed.meta['建议子 Agent 工作模型']
       var metaCreated = parsed.meta['创建时间']
+      var metaSession = parsed.meta['会话 ID']
+      if (metaSession && metaSession !== '-') metaBits.push('会话：' + shortLabel(metaSession, 18))
       if (metaModel && metaModel !== '-') metaBits.push('编排模型：' + metaModel)
       if (metaWorker && metaWorker !== '-') metaBits.push('工作模型：' + metaWorker)
       if (metaCreated && metaCreated !== '-') metaBits.push('创建：' + metaCreated)
       var metaSummary = parsed.meta['任务摘要']
       var metaCard = null
-      if (!task && sameFile && (metaBits.length || (metaSummary && metaSummary !== '（由主 Agent 补充）'))) {
+      if (sameFile && (metaBits.length || (metaSummary && metaSummary !== '（由主 Agent 补充）'))) {
         metaCard = h('div', { style: B.card },
           metaBits.length ? h('div', { style: B.metaRow }, metaBits.map(function (m, i) { return h('span', { key: 'm' + i }, m) })) : null,
           metaSummary ? h('div', { style: B.empty }, '任务摘要：' + metaSummary) : null
@@ -1360,37 +1366,9 @@ window.__ModuleLoader__.load({
       }
       var subCard = h('div', { key: 'sub', style: B.card }, subChildren)
 
-      // 三、产物索引
-      var artChildren = [h('div', { key: 'title', style: B.cardTitle },
-        h('span', null, '产物索引'),
-        h('span', { style: B.sub }, parsed.artifacts.length ? parsed.artifacts.length + ' 个' : '')
-      )]
-      if (!parsed.artifacts.length) {
-        artChildren.push(h('div', { key: 'empty', style: B.empty }, '暂无产物记录。各 Agent 在进度文件的「二、产物索引」中登记产物名称、路径与负责角色后会显示在这里。'))
-      } else {
-        parsed.artifacts.forEach(function (row, i) {
-          artChildren.push(h('div', { key: 'a' + i, style: Object.assign({}, B.item, i === 0 ? { borderTop: 'none', paddingTop: 0 } : null) },
-            h('div', { style: B.roleLine },
-              h('span', { style: B.role }, row.name || '未命名产物'),
-              row.status ? pill(row.status, toneOfStatus(row.status)) : null,
-              row.role ? h('span', { style: B.sub }, row.role) : null
-            ),
-            row.path ? h('div', { style: B.mono }, row.path) : null
-          ))
-        })
-      }
-      var artCard = h('div', { key: 'art', style: B.card }, artChildren)
-
-      // 四、进度区
-      var progressCard = h('div', { key: 'progress', style: B.card },
-        h('div', { style: B.cardTitle },
-          h('span', null, '进度区（追加记录）'),
-          h('span', { style: B.sub }, parsed.progress ? '' : '空')
-        ),
-        parsed.progress
-          ? h('pre', { style: B.pre }, parsed.progress)
-          : h('div', { style: B.empty }, '暂无进度记录。主 Agent 与子 Agent 的里程碑更新、以及 subagent 的启动/结束日志会追加在这里。')
-      )
+      // 按用户要求精简面板：不再渲染「产物索引」与「进度区」两张卡（parseProgress 的解析逻辑
+      // 与 USAGE_COPY 相关文案键保留，供其他引用使用），面板只保留评审分工表、子 Agent 状态
+      // 与共享进度文件信息卡。
 
       var loadingNode = (file.status === 'loading' && !file.text) ? h('div', { style: B.empty }, '正在读取共享进度文件…') : null
 
@@ -1403,9 +1381,7 @@ window.__ModuleLoader__.load({
         planCard,
         subCard,
         sourceInfo,
-        banner,
-        artCard,
-        progressCard
+        banner
       )
     }
 

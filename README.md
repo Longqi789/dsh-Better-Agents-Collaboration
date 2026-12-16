@@ -42,7 +42,7 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 - **断点续接恢复**：上一轮 L1/L2 路由落盘 `.agent-team/route-state.json`（与共享进度文件同目录）；会话中断或 DSH 重启后发送续接指令，无需重新评审即可恢复原路由、分工与进度文件，结果卡以「L2 · 续接」标识。
 - **只读评审结果卡**：对话中以独立卡片显示是否选择多 Agent、评审理由、实际/建议执行模型；L2 另显示建议分工、子 Agent 建议工作模型与共享进度文件路径。卡片不追加 `role=user` 的结论或指令，不承担输入、发送、切换模型或启动子 Agent 等操作。
 - **共享进度**：L2 任务在会话工作目录下创建 `progressFile`（默认 `.agent-team/PROGRESS.md`），含分工表、产物索引、进度区；`autoLog=true` 时自动记录每个子 Agent 的启动、结束状态与最后摘要。
-- **右侧边栏分工面板**：右侧边栏引导页新增「多Agent分工面板」入口，集中展示评审分工表、子 Agent 实时状态（运行中 / 等待启动 / 已结束）、产物索引与进度区；每 4 秒自动刷新，支持手动刷新、嵌套子 Agent 与空态提示。分工状态三色区分：已分派未完成 = 蓝框蓝字「进行中」，已完成 = 绿框绿字「已完成」，失败 / 阻塞 = 红框红字，未分派 = 灰字「待分派」。
+- **右侧边栏分工面板**：右侧边栏引导页新增「多Agent分工面板」入口，集中展示评审分工表与子 Agent 实时状态（运行中 / 等待启动 / 已结束），按用户要求精简（不再展示产物索引与进度区卡片）；每 4 秒自动刷新，支持手动刷新、嵌套子 Agent 与空态提示。分工状态三色区分：已分派未完成 = 蓝框蓝字「进行中」，已完成 = 绿框绿字「已完成」，失败 / 阻塞 = 红框红字，未分派 = 灰字「待分派」。
 - **模型与 Token 用量**：分工面板顶部按「评审 / 编排（或主会话）」分列实际执行的模型与累计 Token 消耗（含缓存输入与输出，以「Token / 万 Token」展示，不做金额换算、不发起额外计费查询）；每个分工名称下方以小字显示该分工实际使用的模型，完成后显示其累计 Token；数据来自 DSH 会话事件（`assistant/message` 的 usage），子 Agent 按子会话独立累计，并行完成顺序不同也不会串账。
 - **中英文元数据与图标**：`locale/zh.json`、`locale/en.json`、`icon.svg`。
 
@@ -105,6 +105,38 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 | 结果卡显示【评审未完成】并附「评审模型未返回文本」等原因 | 评审模型（多为推理模型）思考耗尽输出预算或超时；已默认 `maxTokens=4096`、45000ms。可在设置页调高「评审超时」，或手动固定一个响应更快的评审模型；任务本身不受影响（fail-open） |
 | 设置页没有出现「多Agent协作增强」 | 先确认插件条目 `active`，然后重载插件或重启 DSH Desktop；仍异常请附 DSH 版本与日志反馈 |
 | 想临时关闭 | 设置页关闭「启用」总开关，或在插件管理中禁用该条目；关闭后插件完全透明放行 |
+| 派发子 Agent 报 `child LLM route "…" is not allowed by the current subagent model selection setting`，或 `list_subagent_models` 返回 `(no LLM providers)` | Host 的「子 Agent 模型选择」设置未授权工作模型路由（常见原因：授权列表里的 provider id 已过时，如旧的 `ds4`）。按下方「子 Agent 模型路由配置」小节开启并勾选与 `workerProvider` / `workerModel` 一致的路由后保存，立即生效 |
+
+### 子 Agent 模型路由配置
+
+DSH 0.3.x 起，`subagent` 工具是否接受显式 `provider` / `model` 入参由 Host 的「子智能体模型选择」设置控制（内核服务 `@deepseek-ai/dsh-tool-subagent/model-selection-settings`，命名空间 `subagent-model-selection-settings`）。设置关闭或未授权该路由时：
+
+- 带 `provider` / `model` 的派发报错 `child LLM route "<provider>/<model>" is not allowed by the current subagent model selection setting`；
+- `list_subagent_models` 无参调用返回 `(no LLM providers)`；
+- 子 Agent 只能沿用父 Agent 模型，L2 的工作模型失效、Token 消耗翻倍。
+
+配置步骤（DSH Desktop，立即生效、无需重启）：
+
+1. 打开 `设置 → 子智能体`，找到「模型选择」卡片。
+2. 打开「允许 Agent 为子智能体选择模型」开关。
+3. 在「Agent 可选择的模型」中勾选与本插件 `workerProvider` / `workerModel` 一致的提供方与模型（DeepSeek API 渠道的 provider id 为 `deepseek-official`，常用模型 `deepseek-v4-pro`、`deepseek-flash`）。
+4. 保存。修改立即对所有会话生效。
+
+等价配置（profile 组成行，编辑后重启 DSH Desktop 生效）——`$DSH_HOME\profiles\<profile>\cordis.patch.yml`：
+
+```yaml
+- id: subagent-model-selection-settings
+  name: "@deepseek-ai/dsh-tool-subagent/model-selection-settings"
+  config:
+    enabled: true
+    allowedModels:
+      - provider: deepseek-official
+        model: deepseek-v4-pro
+      - provider: deepseek-official
+        model: deepseek-flash
+```
+
+注意：`allowedModels` 里的 provider id 必须与运行中注册的渠道一致，过期 id（如旧的 `ds4`）会造成「(no LLM providers)」与派发报错；L2 编排指令传给 `subagent` 的 `provider` / `model`（来自 `workerProvider` / `workerModel`）必须落在该允许列表内。`enabled: false` 时显式选择仅允许父 Agent 当前路由，其余路由同样报错。
 
 ## 快速上手
 
@@ -114,7 +146,7 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
    - `L1 · 单干`：由工作模型单干（换用模型时显示切换来源/目标）；
    - `L2 · 多 Agent 协作`：启用多 Agent，展示编排模型、理由（及响应中的分工建议）、建议工作模型与共享进度文件。
 3. 打开工作目录下的 `.agent-team/PROGRESS.md` 查看分工表、产物索引与子 Agent 自动记录。
-4. 打开右侧边栏 →「多Agent分工面板」：查看解析后的分工表、子 Agent 实时状态（每 4 秒刷新，也可手动刷新）与产物索引；面板顶部的「任务用量」卡分列评审与编排（或主会话）的模型与 Token 消耗，分工行下方显示各分工的模型与用量；进度区展示原始追加记录。
+4. 打开右侧边栏 →「多Agent分工面板」：查看解析后的分工表、子 Agent 实时状态（每 4 秒刷新，也可手动刷新）；面板顶部的「任务用量」卡分列评审与编排（或主会话）的模型与 Token 消耗，分工行下方显示各分工的模型与用量。
 5. 如需固定模型：进入 `设置 → 多Agent协作增强`，为评审 / 编排 / 工作分别选择 provider 与模型后保存。
 
 > 说明：`model.select` 是 DSH 的会话级持久选择（原生 `model/selection` 事件），会显示 DSH 自带的 `[model changed: ...]` 提示；后续轮次沿用该选择，直到你手动换模型或下一次路由再次切换。
@@ -212,12 +244,12 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 
 ## 已知限制
 
-- **子 Agent 的模型指定**：DSH 的 `subagent` 工具是否接受 `model` / `provider` 入参取决于当前安装版本。插件在 L2 编排指令中明确要求主 Agent「必须用 subagent 实际分派各分工，禁止代做分工表中的角色任务；subagent 支持指定 model/provider 时，必须统一使用工作模型 provider/model」，并写入实际角色模型供其传递；不支持时由 DSH 自身的 subagent 默认模型决定。
+- **子 Agent 的模型指定**：DSH 0.3.x 的 `subagent` 工具接受 `provider` / `model` 入参，但显式路由必须经过 Host 的「子智能体模型选择」设置授权；未授权时报 `child LLM route "…" is not allowed by the current subagent model selection setting`，`list_subagent_models` 返回 `(no LLM providers)`。前提与配置步骤见「子 Agent 模型路由配置」。
 - **L1 / L2 判定质量**依赖评审模型的输出稳定性；解析器容忍 ```json 代码块与前后解释文字，并对 `"level":"L1"` 做兜底正则；仍失败则 fail-open 并提示。
 - **评审是独立模型调用**：默认 `maxTokens: 4096`、超时 45000ms；原始评审响应不写入对话历史。插件只把结构化路由记录与模型专用指令放进动态运行时上下文；记录随 runtime-context snapshot 持久化，并由客户端渲染为只读结果卡。推理模型的思考过程会占用输出预算，若所选模型思考链很长，结果卡仍可能显示「评审未完成」，可调高超时或改选评审模型。
 - **切模型只在目标角色模型与当前会话模型不同时发生**，且选择是会话级持久的（见「快速上手」说明）。
 - **断点续接的跨重启恢复依赖 `.agent-team/route-state.json`**：仅 L1/L2 且 auto 模式的路由会落盘；会话没有可用工作目录时不写文件（同进程内恢复不受影响）。历史兜底扫描依赖运行时把路由上下文写入会话消息，个别版本可能不含该内容，属可接受的降级。
-- **侧边栏分工面板的数据来源**：分工表 / 产物索引 / 进度区来自当前会话工作目录下的 `progressFile`（最多显示前 400 行，每 4 秒轮询一次，可点「刷新」；手动刷新带三态反馈——「刷新中…」至少 0.9 秒 →「刷新完毕」1.5 秒 → 恢复，自动轮询不触发该节奏；三态由纯状态机驱动，「刷新中…」只由手动点击进入，初始加载与自动轮询不置忙碌态，任何误置都会自动回落，不会卡死）；子 Agent 实时状态来自浏览器端 `useSessions` 中的 `subagentCatalog` 投影与会话运行状态。面板按 Markdown 标题关键词与表格解析进度文件，手工改写成非标准格式的内容可能只显示在进度区。分工行状态与颜色：文件中有真实进展（已完成 / 失败 / 阻塞等）时直接展示；有子 Agent 证据时按实时状态显示（运行中蓝 / 已完成绿 / 失败红）；来自当前路由分工但尚无派发证据（无子 Agent、模型未记录）的行显示灰字「未开始」；纯文件行且无进展时显示灰字「待分派」；文件里的「进行中 / 运行中」声明若无子 Agent 证据支撑也按「未开始」展示，不会虚标进展。
+- **侧边栏分工面板的数据来源**：分工表来自当前会话工作目录下的 `progressFile`（同一会话且文件分工表非空时以文件为准、否则回落本轮路由记录；面板已按用户要求移除产物索引 / 进度区卡片）（最多显示前 400 行，每 4 秒轮询一次，可点「刷新」；手动刷新带三态反馈——「刷新中…」至少 0.9 秒 →「刷新完毕」1.5 秒 → 恢复，自动轮询不触发该节奏；三态由纯状态机驱动，「刷新中…」只由手动点击进入，初始加载与自动轮询不置忙碌态，任何误置都会自动回落，不会卡死）；子 Agent 实时状态来自浏览器端 `useSessions` 中的 `subagentCatalog` 投影与会话运行状态。面板按 Markdown 标题关键词与表格解析进度文件，手工改写成非标准格式的内容可能只显示在进度区。分工行状态与颜色：文件中有真实进展（已完成 / 失败 / 阻塞等）时直接展示；有子 Agent 证据时按实时状态显示（运行中蓝 / 已完成绿 / 失败红）；来自当前路由分工但尚无派发证据（无子 Agent、模型未记录）的行显示灰字「未开始」；纯文件行且无进展时显示灰字「待分派」；文件里的「进行中 / 运行中」声明若无子 Agent 证据支撑也按「未开始」展示，不会虚标进展。
 - **用量统计的数据来源与边界**：模型与 Token 来自 DSH 会话事件的 `assistant/message`（`message.source` 与 `usage`），由 Host 侧 `sessionProjections` 投影按会话累计后经 `useProjection` 推到面板；不发起额外网络或计费请求。面板在存在缺量（「用量未上报」）时会按面板节奏自动补读投影、补齐后自动停止，任务结束后模型与用量自行落地。v1.2.0 之前的历史任务没有评审用量记录，显示「用量未上报」而非 0；被中断的回复按已上报部分累计；子 Agent 未上报用量的回复只标记缺失。分工行的模型归属按「[分工N] 角色名」严格匹配（编排指令已要求这样命名子 Agent），无法唯一关联时显示「未关联，见下方子 Agent」，不会猜测归属；外部/一次性子 Agent 或旧版本历史按实际可见数据展示。父会话用量读取失败时显示重试提示。
 - **界面与端到端验证程度**：v1.0.0 的历史实测已完成 L0/L1/L2 评审、模型切换、子 Agent 委派、进度文件与 fail-open；当时设置页、侧边栏分工面板及更新后的路由结论的桌面端视觉验收受 CUA `getApp` 超时限制。v1.01 已用 `node --test test/host.test.mjs test/client.test.mjs` 验证 18 项 Host/Client 回归测试全部通过，并在真实 DSH Desktop 中热重载为 `enabled: true`、`fiberPhase: active`；新结果卡的真实桌面端视觉与交互走查仍未完成，见 [docs/DETAIL.md](docs/DETAIL.md) 第 13 节。如果遇到界面或行为异常，请带 DSH 版本与复现步骤反馈。
 - 本插件使用非公开稳定性承诺的 DSH 插件接口（`agent/pre-step` waterfall、`systemPrompt.context`、`uiConversation` 事件定义、`conversation.chat.node` 插槽、`configForms`、`settings.section`、`window.__ModuleLoader__` 等），DSH 升级后可能需要适配。

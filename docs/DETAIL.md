@@ -201,6 +201,15 @@ L1 执行指令要求：直接独立完成、不要调用 subagent / subagent_fo
 - **配套语义（v1.3.3 已落地）**：分工行无派发证据时显示「未开始」（中性灰）而非「进行中」——若主 Agent 未派发，面板直接呈现空转事实，不再虚标进度。
 - **回归**：新增 L2 指令强制派发断言（46 项全部通过）；本轮由主编排真实派发 3 个子 Agent（指令强化审查员 / 回归测试员 / 面板联调走查员）复核修复。
 
+### 10.10 v1.3.6：事件契约适配、分工表数据源与子 Agent 模型路由（2026-12-16）
+
+- **分工表数据源（`client.js` boardPlan）**：`plan = task ? (filePlan.length ? filePlan : task.plan) : filePlan`——同一会话且进度文件「一、分工表」非空时以文件为准（主编排改名/重排分工后仍能与派发的「[分工N] 角色名」关联）；跨会话 filePlan 为空，回落路由记录。
+- **真实事件契约（`index.mjs`）**：实测内核 `subagent/start|end` 事件不含 label/name/description；「[分工N] 角色名」只存在于父会话 `subagentCatalog` 投影条目 `{id, createdAt, mode, label, name}` 的 `label`（由 subagent 工具 `label: args.description` 写入，见 `@deepseek-ai/dsh-tool-subagent/src/index.ts:350-357`）。新增 `roleInfoFromCatalog`（`ctx.get('sessions').get(parentSessionId)`，回退 `ctx.agents.get(...).session`；`getProjections(session, ['subagentCatalog'])` 同步返回，取 `values.subagentCatalog` 按 `entry.id === info.id` 匹配）与 `resolveRoleOf`（catalog 优先、旧字段扫描回退）。
+- **结束状态**：`END_STATUS_MAP` 覆盖真实枚举 `completed/aborted/error/max-tokens/refusal` 与旧键名；`onSubStart`/`onSubEnd` 经 `updateTableRow` 按「[分工N]」行号或角色名定位行，仅替换状态列单元格（保留 CRLF 与其余内容），meta 会话 ID 不符、无插件标记或状态未变时不写。
+- **模型路由（profile 补丁）**：`subagent-model-selection-settings.allowedModels` 由过期 provider id `ds4` 改为运行中注册的 `deepseek-official`（flash + pro）；根因是 `@deepseek-ai/dsh-llm-deepseek-api-key/src/index.ts:20` 的 `PROVIDER='deepseek-official'` 与旧配置不一致。修复后 subagent 工具接受 provider/model 参数，子 Agent 用 flash 工作模型，主会话保持 Pro。
+- **面板精简**：移除「产物索引」「进度区」两张卡；信息卡在路由存在时也显示（原 `!task` 条件删除），并新增「会话」元信息行。
+- **回归**：56 项全部通过；新增投影抛错/API 缺失/条目延迟 3 项健壮性测试，5 项旧用例改写为真实事件形状。
+
 ## 11. 验证后修复（2026-12-15，并入 v1.0.0 的历史记录）
 
 第二轮独立审查（需求梳理 + Host/客户端代码审查）后修复并回归：
@@ -306,3 +315,27 @@ v1.0.0 把路由结论/执行指令作为两条 `role=user, source.kind=better-a
 - 离线回归：`node --test --test-isolation=none test/host.test.mjs test/client.test.mjs test/resume.test.mjs test/usage.test.mjs` → **40 pass / 0 fail**（Host 19、Client 7、resume 7、usage 7）；`node --check index.mjs client.js lib/resume.js lib/usage.js` 通过。
 - 用例：`tokenTotal` 缓存分量与总量优先；根会话建任务/累计/同 seq 同 childId 去重；子会话独立累计与 `missing`；续接沿用 `previous` 的 review/models/childIds；新任务重置但保留 `previous`；无路由快照停账；旧 seq/负数不回退。
 - 已知限制：v1.2.0 及更早任务没有 `review` 用量（显示「未上报」）；`assistant/attempt` 与流内 usage 不计入（与 DSH 事件口径一致）；子 Agent 显示依赖父会话 `subagentCatalog` 投影与子会话 `betterAgentsUsage` 投影，历史旧会话由投影按日志回放补齐；窄栏下模型名可换行，长名截断在组件层处理。
+
+## 16. 子 Agent 模型路由配置（2026-12-16，[分工3] 模型分配修复员）
+
+### 16.1 现象与根因
+
+- **现象**：主 Agent 用 `subagent(provider=deepseek-official, model=deepseek-flash)` 派发子 Agent 报错 `child LLM route "deepseek-official/deepseek-flash" is not allowed by the current subagent model selection setting`；`list_subagent_models` 无参调用返回 `(no LLM providers)`；去掉参数后子 Agent 沿用父模型（deepseek-v4-pro），Token 消耗翻倍。
+- **内核判断链**（DSH 0.3.0-rc.3，`@deepseek-ai/dsh-tool-subagent`，路径前缀 `…\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-tool-subagent\`）：
+  - `src/model-selection-settings.ts:33-71`：Host 设置所有者 `SubagentModelSelectionConfig`（服务名 `subagent-model-selection-settings`，`Config` 三个字段全部 `.volatile()`，`enabled` 默认 `false`、`allowedModels` 默认 `[]`、`defaultModel` 默认省略）；`allowedRoutes()` 每次调用实时采样——`enabled=false` 直接返回 `undefined`，开启但列表为空/格式错/重复抛 `INVALID_MODEL_SELECTION_SETTINGS`（:52-60）。
+  - `src/index.ts:298-300`：委派工具在 `modelSelection: true` 且携带显式路由字段时才读 `ctx.get('subagentModelSelection')?.allowedRoutes()`。
+  - `src/model-selection.ts:126-175`：`requestedAgentOptions` / `assertAllowedModelSelection`——设置关闭（`policy === undefined`）时显式选择仅允许父 Agent 当前路由，报错附加 `; while subagent model selection is disabled, explicit selection is limited to the parent route`；设置开启时要求 `provider`+`model` 精确落在 `allowedRoutes()` 内，否则抛 `MODEL_ROUTE_NOT_ALLOWED`（报错文案出处 `:170-174`，附 `ROUTE_DISCOVERY_HINT`，定义在 `:110`）。
+  - `src/list-models.ts:64-69`：无参发现取 `llm.listProviders()` 与策略路由的交集，交集为空返回 `(no LLM providers)`；`list-models.ts:74/87` 提供者/路由级同文案报错。
+- **根因**：`C:\Users\l1904\.dsh\profiles\desktop\cordis.patch.yml`（旧 430-440 行）的 `subagent-model-selection-settings` 行虽已 `enabled: true`，但 `allowedModels` 的 provider 是过期 id `ds4`；运行中 DeepSeek API 渠道注册的 provider id 是 `deepseek-official`（`@deepseek-ai\dsh-llm-deepseek-api-key\src\index.ts:20` `const PROVIDER = 'deepseek-official'`，经 `registerConfigurableProviders` 注册），且注册模型为 `deepseek-flash` / `deepseek-v4-pro`（profile 同文件 llm-deepseek 条目 `models`）。策略路由与注册提供方无交集 → 上述两个症状同时出现。
+
+### 16.2 修复与生效方式
+
+- **A（已落地）**：修改 profile 组成行——provider 由 `ds4` 改为 `deepseek-official`，模型对齐为 `deepseek-v4-pro` 与 `deepseek-flash`；`enabled: true` 不变，未加 `defaultModel`（缺省仍继承父路由）。改前已备份为 `cordis.patch.yml.bak-subagent-model-fix-20261216`。**编辑 profile 组成行需重启 DSH Desktop 生效**（组成在启动时加载）。
+- **B（UI 等价路径，立即生效）**：`设置 → 子智能体 → 模型选择`——打开「允许 Agent 为子智能体选择模型」，在「Agent 可选择的模型」勾选 `deepseek-official` 的 `deepseek-v4-pro` 与 `deepseek-flash`，保存。UI 通过 revision 守卫的设置文档写入（`@deepseek-ai\dsh-client-ui-settings-subagent\src\client\subagent-model-selection-card-controller.ts`，命名空间 `subagent-model-selection-settings`，`save()` 里 `scope.mutate`），覆盖组成默认（服务 Config 注释「inherited when the user document does not override it」），修改立即对所有会话生效，无需重启。
+- **C（附加建议，未实现）**：插件可在 L2 激活时校验 `workerProvider` / `workerModel` 是否落在 `ctx.get('subagentModelSelection')?.allowedRoutes()` 内，不在则把「先用 `list_subagent_models` 确认可用路由，不可用则去掉 provider/model 参数派发」写进结果卡提示；或在 `buildInstruction` 的 L2 指令里按路由可用性措辞。当前 DSH 报错信息本身已足够定位，故仅作建议。
+
+### 16.3 对本插件的含义与验证
+
+- L2 编排指令（`index.mjs:826`）要求主 Agent 以 `workerProvider` / `workerModel`（profile 现配置 `deepseek-official` / `deepseek-flash`）显式派发；Host 设置开启且列表包含这两个值后，子 Agent 才真正使用轻量工作模型，Token 消耗回到预期。
+- 验证方式（重启 DSH Desktop 后）：主会话调用 `list_subagent_models` 应列出 `deepseek-official — DeepSeek API`；`list_subagent_models(provider=deepseek-official)` 应列出 `deepseek-v4-pro` 与 `deepseek-flash`；L2 派发不再报 `MODEL_ROUTE_NOT_ALLOWED`。
+- 约束备忘：`allowedModels` 的 provider id 必须与运行中注册的渠道 id 精确一致；渠道 id 变更（如 `ds4` → `deepseek-official`）后此设置会静默失效，表现为上述两个症状而非配置报错。

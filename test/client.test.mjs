@@ -418,7 +418,7 @@ test('分工表状态：无派发证据（模型未记录）→「未开始」�
   assert.equal(withAgent.tone, 'brand')
 })
 
-test('boardPlan：当前分工行带 assigned；跨会话不合并文件状态，同会话按角色+任务合并', () => {
+test('boardPlan：当前分工行带 assigned；跨会话以 task.plan 为准不合并文件状态，同会话以文件分工表为准', () => {
   const task = { kind: 'task', plan: [{ role: '架构师', task: '设计模块' }, { role: '验收者', task: '跑回归' }], childIds: [] }
   const cross = api.parseProgress(PROGRESS_TEXT)
   const rowsCross = api.boardPlan(task, cross, 'current-session', [])
@@ -432,6 +432,8 @@ test('boardPlan：当前分工行带 assigned；跨会话不合并文件状态�
 
   const same = api.parseProgress(PROGRESS_TEXT.replace('other-session', 'current-session'))
   const rowsSame = api.boardPlan(task, same, 'current-session', [])
+  assert.equal(rowsSame.length, 2)
+  assert.equal(rowsSame[0].assigned, true, '同会话文件分工表行仍带 assigned 标志')
   assert.equal(rowsSame[0].status, '已完成')
   assert.equal(rowsSame[1].status, '进行中')
   const stSame = api.rowStatus(rowsSame[0], api.defaultCopy)
@@ -450,6 +452,85 @@ test('boardPlan：当前分工行带 assigned；跨会话不合并文件状态�
   const rowsPlaceholder = api.boardPlan(null, api.parseProgress(pendingText), 'current-session', [])
   const stPlaceholder = api.rowStatus(rowsPlaceholder[0], api.defaultCopy)
   assert.equal(stPlaceholder.text, '待分派', '占位状态不冒充进展')
+})
+
+test('boardPlan：同会话文件分工表非空时以文件为准（主编排改名重排后行来自文件、assigned 保持）', () => {
+  const task = {
+    kind: 'task',
+    plan: [
+      { role: '架构师', task: '设计模块' },
+      { role: '验收者', task: '跑回归' },
+    ],
+    childIds: ['sub-1', 'sub-2'],
+  }
+  // 主编排调整后的分工：角色改名重排；被派发子 Agent 的标签与文件分工表一致，与路由记录 task.plan 不一致。
+  const adjustedText = [
+    '# 多 Agent 协作进度',
+    '',
+    '- 会话 ID：current-session',
+    '',
+    '## 一、分工表',
+    '',
+    '| # | 角色 | 子任务 | 状态 |',
+    '|---|------|--------|------|',
+    '| 1 | 面板显示修复员 | 修复面板分工表数据源并隐藏产物索引与进度区 | 已完成 |',
+    '| 2 | 回归测试员 | 执行全量回归 | 进行中 |',
+  ].join('\n')
+  const parsed = api.parseProgress(adjustedText)
+  const agents = [
+    { id: 'sub-1', depth: 0, label: '[分工1] 面板显示修复员', name: 'panel-display-fix', usage: { kind: 'agent', models: [{ model: 'workp/flash', total: 100 }], end: 'completed' }, running: false, external: false, known: true, createdAt: 1 },
+    { id: 'sub-2', depth: 0, label: '[分工2] 回归测试员', name: 'regression-tester', usage: { kind: 'agent', models: [], end: '' }, running: true, external: false, known: true, createdAt: 2 },
+  ]
+  const rows = api.boardPlan(task, parsed, 'current-session', agents)
+  assert.equal(rows.length, 2)
+  // 行以文件分工表为准：角色来自文件（含主编排改过的角色名），状态随文件行携带。
+  assert.equal(rows[0].role, '面板显示修复员')
+  assert.equal(rows[0].status, '已完成')
+  assert.equal(rows[1].role, '回归测试员')
+  assert.equal(rows[1].status, '进行中')
+  assert.equal(rows[0].assigned, true, 'task 存在时行仍带 assigned 标志')
+  assert.equal(rows[1].assigned, true)
+  // roleIndex 基于文件分工表匹配被派发子 Agent，消除「未关联/未分发」误报。
+  assert.deepEqual(Array.from(rows[0].agents, a => a.id), ['sub-1'])
+  assert.deepEqual(Array.from(rows[1].agents, a => a.id), ['sub-2'])
+  assert.equal(rows.some(r => r.unassigned), false)
+  const st0 = api.rowStatus(rows[0], api.defaultCopy)
+  assert.equal(st0.text, '已完成')
+  assert.equal(st0.tone, 'success')
+  const st1 = api.rowStatus(rows[1], api.defaultCopy)
+  assert.equal(st1.text, '运行中')
+  assert.equal(st1.tone, 'brand')
+})
+
+test('boardPlan：同会话文件分工表为空时回落 task.plan，跨会话仍以 task.plan 为准', () => {
+  const task = {
+    kind: 'task',
+    plan: [{ role: '架构师', task: '设计模块' }],
+    childIds: [],
+  }
+  const emptyPlanText = [
+    '# 多 Agent 协作进度',
+    '',
+    '- 会话 ID：current-session',
+    '',
+    '## 一、分工表',
+    '',
+    '（待主 Agent 补充）',
+  ].join('\n')
+  const parsedEmpty = api.parseProgress(emptyPlanText)
+  assert.equal(parsedEmpty.plan.length, 0)
+  const rowsEmpty = api.boardPlan(task, parsedEmpty, 'current-session', [])
+  assert.equal(rowsEmpty.length, 1)
+  assert.equal(rowsEmpty[0].role, '架构师', '文件分工表为空时回落路由记录 task.plan')
+  assert.equal(rowsEmpty[0].status, '')
+  assert.equal(rowsEmpty[0].assigned, true)
+
+  const cross = api.parseProgress(PROGRESS_TEXT)
+  const rowsCross = api.boardPlan(task, cross, 'current-session', [])
+  assert.equal(rowsCross.length, 1)
+  assert.equal(rowsCross[0].role, '架构师', '跨会话仍以 task.plan 为准，不受文件影响')
+  assert.equal(rowsCross[0].status, '')
+  assert.equal(rowsCross[0].assigned, true)
 })
 
 // ───────── 刷新反馈节奏（v1.3.2） ─────────

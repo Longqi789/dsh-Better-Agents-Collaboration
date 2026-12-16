@@ -2,6 +2,21 @@
 
 本文件记录 dsh-Better-Agents-Collaboration 的版本变更（Markdown 链接在 GitHub 上自动渲染）。
 
+## [1.3.6] - 2026-12-16
+
+### 修复
+
+- **分工表角色与真实派发对不上**：面板行此前以路由记录 `task.plan` 为准，主编排改名/重排分工后与子 Agent 的「[分工N] 角色名」无法关联，行内显示「未关联」、状态不更新。现同一会话且进度文件分工表非空时，面板行以文件分工表为准（跨会话仍回落路由记录）。
+- **子 Agent 开始/结束事件不携带角色**：实测 DSH 内核 `subagent/start`、`subagent/end` 事件仅含 `runId/provider/parentSessionId/id/local`（end 追加 `stopReason/lastAssistantMessage`），角色标签只存在父会话 `subagentCatalog` 投影条目的 `label`（来源为 subagent 工具的 description 参数）。Host 端新增 `roleInfoFromCatalog`/`resolveRoleOf`：按 childId 从父会话投影取 label 再解析「[分工N] 角色名」，投影缺失/异常时回退旧字段扫描。
+- **结束状态映射不全**：`subagent/end` 的真实 `stopReason` 枚举为 `completed/aborted/error/max-tokens/refusal`。新增 `END_STATUS_MAP`：aborted→已中断、error→失败、max-tokens→失败、refusal→已中断，旧键名（failed/cancelled/canceled/interrupted）继续兼容；分工表行现在会随真实事件自动从「进行中」变为「已完成/已中断/失败」。
+- **子 Agent 模型路由配置**：profile 的 `subagent-model-selection-settings.allowedModels` 使用了过期 provider id `ds4`（运行中注册的 provider 为 `deepseek-official`），导致 subagent 工具拒绝 provider/model 参数、所有子 Agent 退回主会话 Pro 模型。已把 profile 补丁（`cordis.patch.yml:429-442`）改为 `deepseek-official` 的 flash 与 pro 两条路由；实机验证 `list_subagent_models` 已返回目标模型。
+- **面板精简**：按用户要求移除侧边栏「产物索引」与「进度区」两张卡，面板只保留评审分工表、子 Agent 状态与共享进度文件信息卡（解析逻辑保留，供其他引用）。
+
+### 验证
+
+- 离线回归：56 项全部通过（0 fail、0 cancelled）；新增 3 项事件契约健壮性测试（投影抛错/API 缺失/条目延迟出现），5 项旧用例按真实事件形状改写。
+- 实机：子 Agent 派发已按真实「[分工N] 角色名」分工，profile 模型路由修复后子 Agent 全部使用 flash 工作模型。
+
 ## [1.3.5] - 2026-12-16
 
 ### 修复

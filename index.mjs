@@ -463,6 +463,159 @@ export async function apply(ctx, config = {}) {
     }
   }
 
+  // ───────── 分工表行状态同步 ─────────
+  // onSubStart → 进行中；onSubEnd 按结束状态映射；未列出的值不更新。
+  // 真实 subagent/end 的 stopReason 枚举为 completed / aborted / error / max-tokens / refusal；
+  // failed / cancelled / canceled / interrupted 为旧键名，保留兼容。
+  const END_STATUS_MAP = {
+    completed: '已完成',
+    aborted: '已中断',
+    error: '失败',
+    'max-tokens': '失败',
+    refusal: '已中断',
+    failed: '失败',
+    cancelled: '已中断',
+    canceled: '已中断',
+    interrupted: '已中断',
+  }
+
+  // 从子 Agent 事件信息（或 catalog 条目的 label）中提取「[分工N] 角色名」：
+  // 返回 { index, role }（index=0 表示无编号）。
+  // 匹配顺序：label / name / description / roleName；先取带编号的字段，再退回裸角色名。
+  // 真实 subagent/start|end 事件没有这些字段，保留该函数作为旧契约/历史事件的回退。
+  function roleInfoOf(info) {
+    const sources = [info?.label, info?.name, info?.description, info?.roleName]
+    for (const raw of sources) {
+      if (typeof raw !== 'string' || !raw) continue
+      const m = /\[分工(\d+)\]/.exec(raw)
+      if (!m) continue
+      let role = raw.slice(m.index + m[0].length)
+      role = role.replace(/^[\s:：.。、,，;；\-—–]+/, '').trim()
+      role = (role.match(/^[^\s，。,.；;：:！!？?、（）()【】\[\]]+/)?.[0] || role).trim()
+      if (role) return { index: Number(m[1]), role }
+    }
+    for (const raw of [info?.label, info?.name, info?.roleName]) {
+      if (typeof raw !== 'string' || !raw) continue
+      const role = oneLine(raw)
+      if (!role || role.length > 40 || /^(subagent|agent)$/i.test(role)) continue
+      return { index: 0, role }
+    }
+    return null
+  }
+
+  // 从父会话的 subagentCatalog 投影按 childId 查条目 label，再解析分工角色。
+  // 真实事件形状：info = { id, runId, provider, parentSessionId, local[, stopReason, lastAssistantMessage] }；
+  // 「[分工N] 角色名」只存在父会话投影条目 { id, label, name, ... } 的 label 里（label 来自派发 description）。
+  // Host 端假设（与 DSH 内核 listChildren/catalogProjection 一致）：
+  //   sessions = ctx.get('sessions')；session = sessions.get(parentSessionId)（在线 Session）
+  //   snapshot = ctx.sessionProjections.getProjections(session, ['subagentCatalog'])
+  //   entries  = snapshot.values.subagentCatalog（数组，条目 id === 子 Agent id）
+  // 兼容降级：sessions 服务缺失时尝试 ctx.agents.get(parentSessionId).session；
+  // 投影 API 缺失、抛错、返回错误/异常形状、条目不存在或 label 无法解析时一律返回 null，由调用方回退。
+  function roleInfoFromCatalog(info) {
+    try {
+      const parentSessionId = info?.parentSessionId
+      const childId = info?.id
+      if (!parentSessionId || !childId) return null
+      const projections = ctx.sessionProjections || ctx.get?.('sessionProjections')
+      if (!projections || typeof projections.getProjections !== 'function') return null
+      let session
+      try {
+        session = ctx.get?.('sessions')?.get?.(parentSessionId)
+      } catch { /* sessions 服务不可用时尝试 agent 句柄 */ }
+      if (!session) {
+        try { session = ctx.agents?.get?.(parentSessionId)?.session } catch { /* ignore */ }
+      }
+      if (!session) return null
+      const snapshot = projections.getProjections(session, ['subagentCatalog'])
+      if (!snapshot || snapshot.error) return null
+      const entries = snapshot.values?.subagentCatalog
+      if (!Array.isArray(entries)) return null
+      const entry = entries.find(e => e && String(e.id) === String(childId))
+      if (!entry || typeof entry.label !== 'string' || !entry.label) return null
+      return roleInfoOf({ label: entry.label })
+    } catch (err) {
+      debug(`读取父会话 subagentCatalog 角色失败（${info?.id || '未知子Agent'}）：${err?.message || err}`)
+      return null
+    }
+  }
+
+  // 角色解析入口（onSubStart / onSubEnd 共用）：优先父会话 subagentCatalog 条目的 label，
+  // 查不到或解析失败时回退旧行为（扫描事件 info 的 label/name/description/roleName），仍无则 null。
+  function resolveRoleOf(info) {
+    const fromCatalog = roleInfoFromCatalog(info)
+    if (fromCatalog) return fromCatalog
+    return roleInfoOf(info)
+  }
+
+  // 更新「## 一、分工表」匹配行的状态列单元格（只替换状态列，其余内容保持不变）。
+  // opts.roleIndex：来自「[分工N]」的 1-based 行号，优先按行号对齐；无编号时按角色名
+  // 与行角色列包含/相等匹配。opts.parentSessionId：写入前置条件——meta「会话 ID」为空、
+  // 为「-」或等于当前父会话 ID。文件缺失、无插件标记、会话不符、无匹配行或状态未变时
+  // 不写文件。与 appendProgress 一致：Node 单进程、handler 内同步读改写。
+  function updateTableRow(file, role, status, opts = {}) {
+    try {
+      if (!file || !role || !status) return false
+      if (!fs.existsSync(file)) return false
+      const raw = fs.readFileSync(file, 'utf8')
+      if (!raw.includes(PROGRESS_MARKER)) return false
+      const eol = raw.includes('\r\n') ? '\r\n' : '\n'
+      const lines = raw.replace(/\r\n?/g, '\n').split('\n')
+      const sid = String(opts.parentSessionId || '')
+      const oldSid = metaValueOf(lines, '会话 ID')
+      if (oldSid && oldSid !== '-' && oldSid !== sid) return false
+      const section = progressTableSection(lines)
+      if (section.start < 0) return false
+      // 数据行（跳过表头与分隔行），记录行号。
+      const data = []
+      let seenSep = false
+      for (let i = section.start + 1; i < section.end; i++) {
+        const parsed = splitTableLine(lines[i])
+        if (!parsed) continue
+        if (parsed.isSep) { seenSep = true; continue }
+        if (!seenSep) continue
+        data.push({ i, cells: parsed.cells })
+      }
+      if (!data.length) return false
+      let target = -1
+      const roleIndex = Number(opts.roleIndex)
+      if (Number.isInteger(roleIndex) && roleIndex >= 1 && roleIndex <= data.length) {
+        target = data[roleIndex - 1].i
+      } else {
+        const want = oneLine(role)
+        if (!want) return false
+        for (const d of data) {
+          const cell = oneLine(d.cells[1] || '')
+          if (cell === want || cell.includes(want) || want.includes(cell)) { target = d.i; break }
+        }
+      }
+      if (target < 0) return false
+      const cells = splitTableLine(lines[target])?.cells || []
+      if (cells.length < 4 || cells[3] === status) return false
+      // 仅替换第 4 个单元格（状态列）：按未转义的管道符定位该单元格区间，保持其余字符原样。
+      const line = lines[target]
+      const spans = []
+      let start = -1
+      for (let j = 0; j < line.length; j++) {
+        if (line[j] === '|' && (j === 0 || line[j - 1] !== '\\')) {
+          if (start >= 0) spans.push([start, j])
+          start = j + 1
+        }
+      }
+      if (start >= 0 && start < line.length) spans.push([start, line.length])
+      if (spans.length < 4) return false
+      const [s, e] = spans[3]
+      lines[target] = line.slice(0, s) + ` ${status} ` + line.slice(e)
+      const out = lines.join(eol)
+      if (out === raw) return false
+      fs.writeFileSync(file, out, 'utf8')
+      return true
+    } catch (err) {
+      debug(`更新分工表行状态失败（${file || '未知路径'}）：${err?.message || err}`)
+      return false
+    }
+  }
+
   function cwdForParent(parentId) {
     if (!parentId) return null
     try {
@@ -501,6 +654,14 @@ export async function apply(ctx, config = {}) {
     const file = progressPathForCwd(cwd)
     if (!file) return
     ensureProgressFile(file, { sessionId: info.parentSessionId })
+    // 分工表行状态同步：子 Agent 开始时把对应角色行标为「进行中」。
+    const roleInfo = resolveRoleOf(info)
+    if (roleInfo?.role) {
+      updateTableRow(file, roleInfo.role, '进行中', {
+        roleIndex: roleInfo.index,
+        parentSessionId: info.parentSessionId,
+      })
+    }
     appendProgress(file, [
       '',
       `### [subagent/start] 子Agent ${shortId(info.id)}`,
@@ -519,6 +680,18 @@ export async function apply(ctx, config = {}) {
     const file = progressPathForCwd(cwd)
     if (!file) return
     ensureProgressFile(file, { sessionId: info.parentSessionId })
+    // 分工表行状态同步：completed→已完成、aborted/refusal→已中断、error/max-tokens→失败
+    //（旧键名 failed/cancelled/canceled/interrupted 继续兼容）；其余值不更新。
+    const status = END_STATUS_MAP[String(info.stopReason || info.status || '').trim().toLowerCase()]
+    if (status) {
+      const roleInfo = resolveRoleOf(info)
+      if (roleInfo?.role) {
+        updateTableRow(file, roleInfo.role, status, {
+          roleIndex: roleInfo.index,
+          parentSessionId: info.parentSessionId,
+        })
+      }
+    }
     const summary = subagentSummary(info)
     appendProgress(file, [
       '',

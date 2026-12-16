@@ -60,6 +60,9 @@ function makeHarness(options = {}) {
   const contexts = []
   const disposers = []
   const agents = new Map()
+  const subagentCatalogs = new Map(Object.entries(options.subagentCatalogs || {}))
+  const subagentProjectionReads = []
+  const withSubagentCatalog = options.subagentCatalogs !== undefined
   let messageNumber = 0
 
   const ctx = {
@@ -95,6 +98,32 @@ function makeHarness(options = {}) {
     agents: {
       get(id) { return agents.get(id) },
     },
+    get(name) {
+      if (name === 'sessions') return { get(id) { return agents.get(id)?.session } }
+      return undefined
+    },
+  }
+
+  // 真实 Host 端投影 stub：仅带 subagentCatalogs 选项的测试启用（注册为 async，测试需 await h.ready）。
+  // 形状与 DSH 一致：ctx.get('sessions').get(parentSessionId) 取得父会话 Session，
+  // ctx.sessionProjections.getProjections(session, ['subagentCatalog']) 返回
+  // { asOfSeq, values: { subagentCatalog: [{ id, label, name, ... }] }, meta }。
+  if (withSubagentCatalog) {
+    ctx.sessionProjections = {
+      async register() { return {} },
+      getProjections(session, keys) {
+        const sid = typeof session === 'string' ? session : session?.id
+        const requested = Array.from(keys || [])
+        subagentProjectionReads.push({ sessionId: sid, keys: requested })
+        return {
+          asOfSeq: 0,
+          values: requested.includes('subagentCatalog')
+            ? { subagentCatalog: [...(subagentCatalogs.get(sid) || [])] }
+            : {},
+          meta: {},
+        }
+      },
+    }
   }
 
   function makeAgent(id = 's1', opts = {}) {
@@ -147,10 +176,10 @@ function makeHarness(options = {}) {
   }
 
   const routeText = (sid = 's1') => contexts[0] ? contexts[0].text({ session: { id: sid } }) : ''
-  host.apply(ctx, config)
+  const ready = Promise.resolve(host.apply(ctx, config))
   return {
     ctx, config, calls, followups, selections, handlers, contexts, agents,
-    makeAgent, payload, run, routeText,
+    makeAgent, payload, run, routeText, ready, subagentCatalogs, subagentProjectionReads,
     record: (sid = 's1') => routeRecord(routeText(sid)),
     dispose() { while (disposers.length) disposers.pop()() },
   }
@@ -163,6 +192,58 @@ const l2Plan = [
   { role: '验收者', task: '复核实现并运行回归测试' },
 ]
 const l2 = { text: JSON.stringify({ level: 'L2', reason: '分开设计与验收更稳妥', plan: l2Plan }) }
+
+// 构造一份含插件标记、meta 会话 ID 与「一、分工表」的共享进度文件文本。
+function progressBody(sessionId, rows) {
+  return [
+    '# 多 Agent 协作进度',
+    '',
+    '> 本文件由 dsh-Better-Agents-Collaboration 插件初始化，供主 Agent 与子 Agent 共享进度与产物索引。',
+    '',
+    `- 会话 ID：${sessionId}`,
+    '- 创建时间：2026-12-16T00:00:00.000Z',
+    '',
+    '## 一、分工表',
+    '',
+    '| # | 角色 | 子任务 | 状态 |',
+    '|---|------|--------|------|',
+    ...rows.map(r => `| ${r.no} | ${r.role} | ${r.task} | ${r.status} |`),
+    '',
+    '## 二、产物索引',
+    '',
+    '| 产物 | 路径 | 负责角色 | 状态 |',
+    '|------|------|----------|------|',
+    '| （待主 Agent 补充） | | | |',
+    '',
+    '## 三、进度区（追加记录）',
+    '',
+  ].join('\n')
+}
+
+// 读取分工表中指定角色行的状态列单元格。
+function rowStatusOf(text, role) {
+  const line = String(text).split(/\r?\n/).find(s => s.startsWith('|') && s.includes(`| ${role} |`))
+  assert.ok(line, `分工表缺少角色行：${role}`)
+  return line.split('|').map(c => c.trim())[4]
+}
+
+// 真实 subagent/start 事件 info 形状：只有 id/runId/provider/parentSessionId/local，
+// 不含 label/name/description/roleName/status。subagent/end 追加 stopReason 与可选 lastAssistantMessage。
+function subStartInfo(id, opts = {}) {
+  return {
+    id,
+    runId: opts.runId || ('run-' + id),
+    provider: opts.provider || 'spawn',
+    parentSessionId: opts.parentSessionId || 's-parent',
+    local: opts.local === undefined ? true : opts.local,
+  }
+}
+
+function subEndInfo(id, stopReason, opts = {}) {
+  const info = { ...subStartInfo(id, opts), stopReason }
+  if (opts.lastAssistantMessage !== undefined) info.lastAssistantMessage = opts.lastAssistantMessage
+  return info
+}
 
 test('注册动态运行时上下文，不依赖 required 或手造消息', async (t) => {
   const h = makeHarness()
@@ -793,4 +874,364 @@ test('同会话续接：保留子 Agent 已写状态，不重置为进行中', a
   assert.match(updated, /会话 ID：s-keep/)
   assert.match(updated, /\| 1 \| 架构师 \| 梳理模块边界与实施顺序 \| 进行中 \|/)
   assert.match(updated, /\| 2 \| 验收者 \| 复核实现并运行回归测试 \| 已完成 \|/, '同会话续接保留已完成状态')
+})
+
+test('subagent/start 与 subagent/end 按真实事件形状 + 父会话 subagentCatalog 的 [分工N] label 更新分工表', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-row-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({
+    cwd: tmp,
+    config: { autoLog: true },
+    subagentCatalogs: {
+      's-parent': [
+        { id: 'sub-aaa', label: '[分工1] 架构师', name: 'architect', mode: 'spawn' },
+        { id: 'sub-bbb', label: '[分工2] 验收者', name: 'reviewer', mode: 'spawn' },
+        { id: 'sub-ccc', label: '验收者', name: 'reviewer-bare', mode: 'spawn' },
+        { id: 'sub-other', label: '[分工1] 架构师', name: 'architect' },
+      ],
+    },
+  })
+  t.after(() => h.dispose())
+  await h.ready
+  h.makeAgent('s-parent')
+  const file = path.join(tmp, '.agent-team', 'PROGRESS.md')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, progressBody('s-parent', [
+    { no: 1, role: '架构师', task: '梳理模块边界与实施顺序', status: '未开始' },
+    { no: 2, role: '验收者', task: '复核实现并运行回归测试', status: '未开始' },
+  ]), 'utf8')
+  const start = h.handlers.get('subagent/start')[0]
+  const end = h.handlers.get('subagent/end')[0]
+
+  // 事件 info 只有真实字段（无 label/name/description/roleName/status）；角色从父会话 catalog 的 label 解析
+  assert.deepEqual(Object.keys(subStartInfo('sub-aaa', { runId: 'r1' })).sort(), ['id', 'local', 'parentSessionId', 'provider', 'runId'])
+  start(subStartInfo('sub-aaa', { runId: 'r1' }))
+  let text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '进行中', 'start 后 catalog 的 [分工1] 应对齐第 1 行置为进行中')
+  assert.equal(rowStatusOf(text, '验收者'), '未开始', '其他行不受影响')
+  assert.match(text, /### \[subagent\/start\] 子Agent sub-aaa/, '进度区追加不受影响')
+  assert.match(text, /- runId：r1/)
+  assert.match(text, /- provider：spawn/)
+  assert.match(text, /- local：是/)
+  assert.match(text, /\| # \| 角色 \| 子任务 \| 状态 \|/, '表头保持原样')
+  assert.match(text, /\|---\|------\|--------\|------\|/, '分隔行保持原样')
+  assert.ok(h.subagentProjectionReads.some(r => r.sessionId === 's-parent' && r.keys.includes('subagentCatalog')),
+    '角色应通过父会话 Session 的 subagentCatalog 投影读取')
+
+  // completed → 已完成；真实 end 可带 lastAssistantMessage
+  end(subEndInfo('sub-aaa', 'completed', { runId: 'r1', lastAssistantMessage: [{ type: 'text', text: '架构方案已完成' }] }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '已完成', 'completed 应映射为已完成')
+  assert.equal(rowStatusOf(text, '验收者'), '未开始')
+  assert.match(text, /### \[subagent\/end\] 子Agent sub-aaa/)
+  assert.match(text, /- 结束状态：completed/)
+  assert.match(text, /- 摘要：架构方案已完成/)
+
+  // [分工2] 按 N 对齐第 2 行；error → 失败
+  start(subStartInfo('sub-bbb', { runId: 'r2' }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '验收者'), '进行中')
+  assert.equal(rowStatusOf(text, '架构师'), '已完成', '其他行不受影响')
+  end(subEndInfo('sub-bbb', 'error', { runId: 'r2' }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '验收者'), '失败', 'error 应映射为失败')
+
+  // catalog label 无 [分工N] 编号时退回按角色名匹配；aborted → 已中断
+  start(subStartInfo('sub-ccc', { runId: 'r3' }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '验收者'), '进行中', 'catalog 裸角色名标签应按角色名匹配到验收者行')
+  end(subEndInfo('sub-ccc', 'aborted', { runId: 'r3' }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '验收者'), '已中断', 'aborted 应映射为已中断')
+
+  // 表格之外的区块保持原样
+  assert.match(text, /（待主 Agent 补充）/, '产物索引保留')
+  assert.match(text, /- 会话 ID：s-parent/, 'meta 行保留')
+  assert.equal((text.match(/\| 1 \| 架构师 \|/g) || []).length, 1, '分工表不重复')
+})
+
+test('结束状态映射覆盖真实 stopReason 枚举并兼容旧键名；未列出的值不更新', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-row-stop-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const catalog = [
+    { id: 'sub-aborted', label: '[分工1] 架构师', name: 'architect' },
+    { id: 'sub-error', label: '[分工2] 验收者', name: 'reviewer' },
+    { id: 'sub-max-tokens', label: '[分工1] 架构师', name: 'architect' },
+    { id: 'sub-refusal', label: '[分工2] 验收者', name: 'reviewer' },
+    { id: 'sub-completed', label: '[分工1] 架构师', name: 'architect' },
+    { id: 'sub-unknown', label: '[分工1] 架构师', name: 'architect' },
+    { id: 'sub-failed-legacy', label: '[分工1] 架构师', name: 'architect' },
+    { id: 'sub-cancelled-legacy', label: '[分工1] 架构师', name: 'architect' },
+    { id: 'sub-canceled-legacy', label: '[分工1] 架构师', name: 'architect' },
+    { id: 'sub-int', label: '[分工2] 验收者', name: 'reviewer' },
+  ]
+  const h = makeHarness({ cwd: tmp, config: { autoLog: true }, subagentCatalogs: { 's-parent': catalog } })
+  t.after(() => h.dispose())
+  await h.ready
+  h.makeAgent('s-parent')
+  const file = path.join(tmp, '.agent-team', 'PROGRESS.md')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const rows = [
+    { no: 1, role: '架构师', task: '梳理模块边界与实施顺序', status: '未开始' },
+    { no: 2, role: '验收者', task: '复核实现并运行回归测试', status: '未开始' },
+  ]
+  fs.writeFileSync(file, progressBody('s-parent', rows), 'utf8')
+  const end = h.handlers.get('subagent/end')[0]
+
+  // 真实枚举：aborted → 已中断
+  end(subEndInfo('sub-aborted', 'aborted'))
+  let text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '已中断', 'aborted 应映射为已中断')
+  assert.equal(rowStatusOf(text, '验收者'), '未开始')
+
+  // 真实枚举：error → 失败
+  end(subEndInfo('sub-error', 'error'))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '验收者'), '失败', 'error 应映射为失败')
+  assert.equal(rowStatusOf(text, '架构师'), '已中断', '其他行不受影响')
+
+  // 真实枚举：max-tokens → 失败
+  end(subEndInfo('sub-max-tokens', 'max-tokens'))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '失败', 'max-tokens 应映射为失败')
+
+  // 真实枚举：refusal → 已中断
+  end(subEndInfo('sub-refusal', 'refusal'))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '验收者'), '已中断', 'refusal 应映射为已中断')
+
+  // 真实枚举：completed → 已完成
+  end(subEndInfo('sub-completed', 'completed'))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '已完成', 'completed 应映射为已完成')
+
+  // 未列出的结束状态不覆盖已有状态
+  end(subEndInfo('sub-unknown', 'timeout'))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '已完成', '未列出的结束状态不覆盖已有状态')
+  assert.match(text, /- 结束状态：timeout/, '未列出的结束状态仍照常追加进度记录')
+
+  // 旧键名继续兼容（failed / cancelled；cancelled 大写同时验证 stopReason 小写归一化保留）
+  end(subEndInfo('sub-failed-legacy', 'failed'))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '失败', '旧键 failed 仍映射为失败')
+  end(subEndInfo('sub-cancelled-legacy', 'CANCELLED'))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '已中断', '旧键 cancelled 仍映射为已中断，且 stopReason 沿用大小写归一化')
+  assert.match(text, /- 结束状态：CANCELLED/, '进度区保留原始结束状态文本')
+
+  // 重置表格后验证其余旧键 canceled / interrupted
+  fs.writeFileSync(file, progressBody('s-parent', rows), 'utf8')
+  end(subEndInfo('sub-canceled-legacy', 'canceled'))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '已中断', '旧键 canceled 仍映射为已中断')
+  end(subEndInfo('sub-int', 'interrupted'))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '验收者'), '已中断', '旧键 interrupted 仍映射为已中断')
+  assert.match(text, /### \[subagent\/end\] 子Agent sub-int/, '进度区照常追加')
+})
+
+test('匹配不到分工表角色行时不更新表格（行号越界/角色不匹配/catalog 与事件均无角色信息）', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-row-nomatch-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({
+    cwd: tmp,
+    config: { autoLog: true },
+    subagentCatalogs: {
+      's-parent': [
+        { id: 'sub-x1', label: '[分工9] 不存在的角色', name: 'x1' },
+        { id: 'sub-x2', label: '编码者', name: 'x2' },
+        { id: 'sub-x4', name: '架构师', mode: 'spawn' },
+        { id: 'sub-other', label: '[分工1] 架构师', name: 'other' },
+      ],
+    },
+  })
+  t.after(() => h.dispose())
+  await h.ready
+  h.makeAgent('s-parent')
+  const file = path.join(tmp, '.agent-team', 'PROGRESS.md')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, progressBody('s-parent', [
+    { no: 1, role: '架构师', task: '梳理模块边界与实施顺序', status: '未开始' },
+  ]), 'utf8')
+  const start = h.handlers.get('subagent/start')[0]
+  const end = h.handlers.get('subagent/end')[0]
+
+  start(subStartInfo('sub-x1', { runId: 'rx1' }))
+  let text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '未开始', '行号越界且角色不匹配时不得修改')
+  assert.match(text, /### \[subagent\/start\] 子Agent sub-x1/, '进度区追加不受影响')
+
+  start(subStartInfo('sub-x2', { runId: 'rx2' }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '未开始', '角色名不匹配时不得修改')
+
+  // catalog 中只有其他子 Agent 的条目；sub-x3 无 catalog 条目且事件无角色字段 → 安全跳过
+  start(subStartInfo('sub-x3', { runId: 'rx3' }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '未开始', 'catalog 无对应 childId 且事件无字段时安全跳过')
+  assert.match(text, /### \[subagent\/start\] 子Agent sub-x3/, '进度区照常追加')
+
+  end(subEndInfo('sub-x3', 'completed', { runId: 'rx3' }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '未开始', 'end 同样安全跳过')
+  assert.match(text, /### \[subagent\/end\] 子Agent sub-x3/, '缺少角色信息时进度区追加仍正常')
+  assert.match(text, /- 结束状态：completed/)
+
+  // catalog 条目存在但缺 label：只认 label，不拿条目 name 顶替
+  start(subStartInfo('sub-x4', { runId: 'rx4' }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '未开始', 'catalog 条目缺 label 时回退事件字段，事件也无字段则跳过')
+  assert.match(text, /### \[subagent\/start\] 子Agent sub-x4/)
+})
+
+test('非插件初始化文件（无标记）不更新分工表', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-row-nomark-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({
+    cwd: tmp,
+    config: { autoLog: true },
+    subagentCatalogs: { 's-parent': [{ id: 'sub-y', label: '[分工1] 架构师', name: 'architect' }] },
+  })
+  t.after(() => h.dispose())
+  await h.ready
+  h.makeAgent('s-parent')
+  const file = path.join(tmp, '.agent-team', 'PROGRESS.md')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const body = progressBody('s-parent', [
+    { no: 1, role: '架构师', task: '梳理模块边界与实施顺序', status: '未开始' },
+  ]).replace('dsh-Better-Agents-Collaboration', '第三方脚本初始化')
+  fs.writeFileSync(file, body, 'utf8')
+  const start = h.handlers.get('subagent/start')[0]
+
+  start(subStartInfo('sub-y', { runId: 'ry' }))
+  const after = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(after, '架构师'), '未开始', '无标记文件的分工表状态不得被修改')
+  assert.ok(after.startsWith(body), '除进度区追加外文件内容不得被改写')
+})
+
+test('meta 会话 ID 不属于当前父会话时不更新；为「-」时允许更新', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-row-sid-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({
+    cwd: tmp,
+    config: { autoLog: true },
+    subagentCatalogs: {
+      's-parent': [
+        { id: 'sub-z', label: '[分工1] 架构师', name: 'architect' },
+        { id: 'sub-z2', label: '[分工1] 架构师', name: 'architect' },
+      ],
+    },
+  })
+  t.after(() => h.dispose())
+  await h.ready
+  h.makeAgent('s-parent')
+  const file = path.join(tmp, '.agent-team', 'PROGRESS.md')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, progressBody('s-other', [
+    { no: 1, role: '架构师', task: '梳理模块边界与实施顺序', status: '未开始' },
+  ]), 'utf8')
+  const start = h.handlers.get('subagent/start')[0]
+
+  start(subStartInfo('sub-z', { runId: 'rz' }))
+  let text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '未开始', '会话 ID 不一致时不得修改')
+
+  fs.writeFileSync(file, progressBody('-', [
+    { no: 1, role: '架构师', task: '梳理模块边界与实施顺序', status: '未开始' },
+  ]), 'utf8')
+  start(subStartInfo('sub-z2', { runId: 'rz2' }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '进行中', '会话 ID 为「-」视为未绑定，允许更新')
+})
+
+test('投影读取抛错或返回错误快照时安全降级到事件字段回退，不抛异常', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-row-projfail-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({ cwd: tmp, config: { autoLog: true }, subagentCatalogs: { 's-parent': [] } })
+  t.after(() => h.dispose())
+  await h.ready
+  h.makeAgent('s-parent')
+  const file = path.join(tmp, '.agent-team', 'PROGRESS.md')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, progressBody('s-parent', [
+    { no: 1, role: '架构师', task: '梳理模块边界与实施顺序', status: '未开始' },
+  ]), 'utf8')
+  const start = h.handlers.get('subagent/start')[0]
+  const end = h.handlers.get('subagent/end')[0]
+
+  // 1) 投影抛错：不向上抛出，回退旧行为（事件自带 label）
+  h.ctx.sessionProjections.getProjections = () => { throw new Error('projection boom') }
+  assert.doesNotThrow(() => start({ ...subStartInfo('sub-fb1', { runId: 'rf1' }), label: '[分工1] 架构师' }))
+  let text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '进行中', '投影抛错时应回退事件字段解析角色')
+  assert.match(text, /### \[subagent\/start\] 子Agent sub-fb1/)
+
+  // 2) 快照带 error：同样安全降级
+  h.ctx.sessionProjections.getProjections = () => ({ error: new Error('projection failed') })
+  assert.doesNotThrow(() => end({ ...subEndInfo('sub-fb1', 'completed', { runId: 'rf1' }), label: '[分工1] 架构师' }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '已完成', '错误快照应按无 catalog 角色处理并回退事件字段')
+  assert.match(text, /### \[subagent\/end\] 子Agent sub-fb1/)
+
+  // 3) 异常形状（entries 非数组）+ 无事件角色字段：安全跳过但进度区照常追加
+  h.ctx.sessionProjections.getProjections = () => ({ values: { subagentCatalog: 'broken' } })
+  assert.doesNotThrow(() => start(subStartInfo('sub-fb2', { runId: 'rf2' })))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '已完成', '无法解析角色时不修改表格')
+  assert.match(text, /### \[subagent\/start\] 子Agent sub-fb2/, '异常形状下进度区照常追加')
+})
+
+test('sessionProjections API 缺失时回退旧事件字段；无角色字段安全跳过', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-row-noproj-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({ cwd: tmp, config: { autoLog: true } })
+  t.after(() => h.dispose())
+  h.makeAgent('s-parent')
+  assert.equal(h.ctx.sessionProjections, undefined, '默认 harness 不带投影 API')
+  const file = path.join(tmp, '.agent-team', 'PROGRESS.md')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, progressBody('s-parent', [
+    { no: 1, role: '架构师', task: '梳理模块边界与实施顺序', status: '未开始' },
+  ]), 'utf8')
+  const start = h.handlers.get('subagent/start')[0]
+  const end = h.handlers.get('subagent/end')[0]
+
+  // 旧契约事件字段兼容：无投影 API 仍能按事件 label 更新
+  start({ ...subStartInfo('sub-old', { runId: 'ro1' }), label: '[分工1] 架构师' })
+  let text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '进行中', '投影 API 缺失时回退事件 label 字段')
+
+  // 真实事件无角色字段：安全跳过，进度区照常追加
+  end(subEndInfo('sub-no', 'completed', { runId: 'ro2' }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '进行中', '无投影 API 且事件无角色字段时安全跳过')
+  assert.match(text, /### \[subagent\/end\] 子Agent sub-no/, '进度区照常追加')
+})
+
+test('投影每次事件实时读取：start 时 catalog 尚无条目则跳过，条目写入后 end 仍能同步状态', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-row-late-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({ cwd: tmp, config: { autoLog: true }, subagentCatalogs: { 's-parent': [] } })
+  t.after(() => h.dispose())
+  await h.ready
+  h.makeAgent('s-parent')
+  const file = path.join(tmp, '.agent-team', 'PROGRESS.md')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, progressBody('s-parent', [
+    { no: 1, role: '架构师', task: '梳理模块边界与实施顺序', status: '未开始' },
+  ]), 'utf8')
+  const start = h.handlers.get('subagent/start')[0]
+  const end = h.handlers.get('subagent/end')[0]
+
+  start(subStartInfo('sub-late', { runId: 'rl1' }))
+  let text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '未开始', 'catalog 尚无该 childId 时 start 安全跳过')
+  assert.match(text, /### \[subagent\/start\] 子Agent sub-late/)
+
+  h.subagentCatalogs.get('s-parent').push({ id: 'sub-late', label: '[分工1] 架构师', name: 'architect', mode: 'spawn' })
+  end(subEndInfo('sub-late', 'completed', { runId: 'rl1' }))
+  text = fs.readFileSync(file, 'utf8')
+  assert.equal(rowStatusOf(text, '架构师'), '已完成', 'catalog 条目出现后 end 应实时读取并更新')
+  assert.match(text, /### \[subagent\/end\] 子Agent sub-late/)
 })
