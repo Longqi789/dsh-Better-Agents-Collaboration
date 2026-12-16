@@ -17,14 +17,25 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
+import {
+  isPureResumeText,
+  isRestorableRecord,
+  buildReviewerHistory,
+  findLatestRouteRecord,
+  ROUTE_RECORD_PREFIX,
+  ROUTE_STATE_FILENAME,
+  loadRouteState,
+  saveRouteState,
+} from './lib/resume.js'
 
 export const name = 'better-agents-collaboration'
 export const inject = ['agents', 'llm', 'systemPrompt']
 
 const LOG_PREFIX = '[dsh-Better-Agents-Collaboration]'
 const ROUTE_CONTEXT_NAME = 'better-agents-collaboration:route'
-const ROUTE_RECORD_PREFIX = 'BA_COLLAB_ROUTE_V1 '
-const DEFAULT_SKIP_PATTERNS = '^(hi|hello|hey|你好|您好|嗨|在吗|谢谢|感谢|多谢|thanks|thank you|thx|ok|okay|好的|好|嗯|嗯嗯|行|可以|收到|明白|了解|继续|继续吧|继续执行|go on|continue)[!！。.~～,，?？\\s]*$'
+// 续接指令（继续/接着/接续…）不再列入默认跳过规则：它们由断点续接恢复逻辑优先接管，
+// 不存在可恢复路由时才落入本规则/常规评审。
+const DEFAULT_SKIP_PATTERNS = '^(hi|hello|hey|你好|您好|嗨|在吗|谢谢|感谢|多谢|thanks|thank you|thx|ok|okay|好的|好|嗯|嗯嗯|行|可以|收到|明白|了解)[!！。.~～,，?？\\s]*$'
 
 export const Config = z.object({
   enabled: z.boolean().default(true).volatile(),
@@ -42,6 +53,8 @@ export const Config = z.object({
   minReviewChars: z.number().default(4).volatile(),
   progressFile: z.string().default('.agent-team/PROGRESS.md').volatile(),
   skipPatterns: z.string().default(DEFAULT_SKIP_PATTERNS).volatile(),
+  resumeRoute: z.boolean().default(true).volatile(),
+  reviewHistoryTurns: z.number().default(6).volatile(),
 })
 
 // ────────────────────────────── 通用小工具 ──────────────────────────────
@@ -268,6 +281,16 @@ export function apply(ctx, config = {}) {
     return progressPathForCwd(agent?.session?.header?.cwd)
   }
 
+  // 续接状态文件与共享进度文件同目录（默认 .agent-team/route-state.json）。
+  function routeStatePathFor(progressPath) {
+    if (!progressPath) return null
+    return path.join(path.dirname(progressPath), ROUTE_STATE_FILENAME)
+  }
+
+  function routeStatePathForCwd(cwd) {
+    return routeStatePathFor(progressPathForCwd(cwd))
+  }
+
   function ensureProgressFile(file, info = {}) {
     try {
       if (!file) return false
@@ -401,27 +424,34 @@ export function apply(ctx, config = {}) {
       '- L1：简单到中等，可由一个更轻量的「工作模型」独立完成，不需要子 Agent、不需要并行协作（例如中等复杂度的单文件代码修改、短文本生成、单一小重构）。',
       '- L2：值得启用多 Agent 协作。任务复杂、多步骤、可拆分并行、需要多个角色/视角或多个独立产物（例如：需求分析+架构设计+编码+测试、大型调研、多文件跨模块改造、需要评审/验证/测试配合）。由主编排模型规划并分派子 Agent 可明显提速或提质。',
       '',
+      '续接与历史规则：',
+      '- 若用户新消息是「继续/接着/接续/继续任务」等续接指令（或与最近任务直接相关的追问），必须结合会话历史与「上一轮路由记录」评审：恢复上一轮的等级与分工继续推进，通常维持原等级（如原为 L2 则仍评 L2），不要因为续接指令本身很简短就降级为 L0。',
+      '- 只有与历史完全无关的新消息（如「你好」或明确的新话题）才按孤立新消息独立评审。',
+      '',
       '回答格式（严格 JSON）：',
       '{"level":"L0|L1|L2","reason":"不超过80字的中文理由","plan":[{"role":"角色名","task":"该角色负责的子任务","needs":"依赖或补充说明，可省略"}]}',
       '要求：level 与 reason 必填；plan 只在 L2 时给出 2~5 条具体分工，L0/L1 可为空数组；不要输出 JSON 以外的任何内容。',
     ].join('\n')
   }
 
-  function reviewerUserPrompt({ text, selection, roles }) {
+  function reviewerUserPrompt({ text, selection, roles, historyText }) {
     const lines = [
       `【当前会话模型】${labelOf(selection)}`,
       `【可用模型】评审模型：${labelOf(roles.review)}；编排模型（Pro 级）：${labelOf(roles.orchestrator)}；工作模型（轻量）：${labelOf(roles.worker)}`,
       '【用户任务原文】',
       clip(text, 4000),
     ]
+    if (historyText) {
+      lines.push('', historyText)
+    }
     return lines.join('\n')
   }
 
-  async function callReviewer({ agent, signal: agentSignal, timeoutMs, text, selection, roles }) {
+  async function callReviewer({ agent, signal: agentSignal, timeoutMs, text, selection, roles, historyText }) {
     const target = roles.review
     if (!target?.provider || !target?.model) throw new Error('未找到可用于评审的模型')
     const system = reviewerSystemPrompt()
-    const prompt = reviewerUserPrompt({ text, selection, roles })
+    const prompt = reviewerUserPrompt({ text, selection, roles, historyText })
     let combined = AbortSignal.timeout(timeoutMs)
     try {
       if (agentSignal && typeof AbortSignal.any === 'function') combined = AbortSignal.any([agentSignal, combined])
@@ -590,7 +620,7 @@ export function apply(ctx, config = {}) {
     if (entry && (!recordId || entry.record.id === recordId)) state.reviews.delete(sid)
   }
 
-  function publishRoute(sid, record, instruction) {
+  function publishRoute(sid, record, instruction, cwd) {
     const lines = [
       '[多Agent协作增强 · 插件内部上下文（不是用户原文）]',
       '以下结构化记录由插件根据本轮路由评审生成，不是用户原文；请结合它执行用户请求。',
@@ -608,7 +638,145 @@ export function apply(ctx, config = {}) {
       lines.push('', '评审判定为 L0：不需要多 Agent 协作，沿用当前模型直接完成用户请求。')
     }
     rememberMap(state.reviews, sid, { modelText: lines.join('\n'), record })
+    // 可恢复路由（auto 模式、status=ok、L1/L2）落盘一份状态文件，供会话中断或 DSH 重启后续接。
+    if (record.mode !== 'advice' && isRestorableRecord(record) && cwd) {
+      const statePath = routeStatePathForCwd(cwd)
+      if (statePath && !saveRouteState(statePath, sid, record)) {
+        debug(`续接状态文件写入失败：${statePath}`)
+      }
+    }
     debug(`路由评审已发布：session=${shortId(sid)} id=${shortId(record.id)} status=${record.status} level=${record.level || '-'}`)
+  }
+
+  // ───────── 中断续接：上一轮路由捕获与评审历史上下文 ─────────
+  // 三层来源：内存 state.reviews（同进程）→ route-state.json 文件（跨重启）→
+  // 会话消息历史扫描（兜底；依赖运行时把运行时上下文写入会话日志，找不到也无害）。
+  function capturePreviousRoute(session) {
+    let best = null
+    try {
+      const mem = state.reviews.get(session?.id)?.record
+      if (isRestorableRecord(mem)) best = mem
+    } catch { /* ignore */ }
+    try {
+      const statePath = routeStatePathForCwd(session?.header?.cwd)
+      const file = loadRouteState(statePath)
+      if (file && file.sessionId === session?.id && isRestorableRecord(file.record)) {
+        if (!best || Number(file.record.at || 0) > Number(best.at || 0)) best = file.record
+      }
+    } catch { /* ignore */ }
+    try {
+      const msgs = session?.deriveMessages?.()
+      const fromHistory = findLatestRouteRecord(msgs)
+      if (isRestorableRecord(fromHistory) && (!best || Number(fromHistory.at || 0) > Number(best.at || 0))) {
+        best = fromHistory
+      }
+    } catch { /* ignore */ }
+    return best
+  }
+
+  function buildHistoryForReview(session, claimed, prevRecord) {
+    try {
+      const msgs = session?.deriveMessages?.()
+      if (!Array.isArray(msgs)) return ''
+      const exclude = new Set()
+      for (const m of claimed || []) {
+        if (typeof m?.id === 'string') exclude.add(m.id)
+      }
+      const maxTurns = clamp(Math.round(getNum('reviewHistoryTurns', 6)), 0, 20)
+      return buildReviewerHistory(msgs, { maxTurns, excludeIds: exclude, prevRecord })
+    } catch {
+      return ''
+    }
+  }
+
+  // 续接快速路径：恢复上一轮 L1/L2 路由（重新解析角色模型、复用原分工与进度文件）。
+  // 返回 null 表示恢复不可行（角色模型不可用等），由调用方退回常规评审流程。
+  async function tryResumeRoute({ payload, agent, session, previous, fresh, text, rawMode, base }) {
+    const mode = rawMode === 'advice' ? 'advice' : 'auto'
+    const selection = payload.modelSelection ?? agent.model?.current?.()
+    const level = previous.level === 'L1' ? 'L1' : 'L2'
+    const roleName = level === 'L1' ? '工作模型' : '编排模型'
+    let roles = null
+    try {
+      roles = await resolveRoles(selection)
+    } catch { /* ignore */ }
+    if (!roles) return null
+    const target = level === 'L1' ? roles.worker : roles.orchestrator
+    if (!target?.provider || !target?.model) return null
+
+    let progressPath = null
+    if (level === 'L2') {
+      progressPath = progressPathForAgent(agent)
+        || (typeof previous.progressPath === 'string' ? previous.progressPath : null)
+      if (progressPath) {
+        ensureProgressFile(progressPath, {
+          sessionId: session.id,
+          taskSummary: text,
+          plan: previous.plan || [],
+          orchestrator: labelOf(target),
+          worker: labelOf(roles.worker),
+        })
+      }
+    }
+    const plan = level === 'L2' ? (previous.plan || []) : []
+    const reason = `检测到续接指令（“${clip(oneLine(text), 24)}”），已恢复中断前的 ${level} 路由与分工，接续原任务继续推进。`
+    const same = sameSelection(selection, target)
+
+    if (mode === 'advice') {
+      const record = makeRouteRecord({
+        mode,
+        status: 'ok',
+        level,
+        reason,
+        plan,
+        selection: labelOf(selection),
+        roleName,
+        target: labelOf(target),
+        worker: level === 'L2' ? labelOf(roles.worker) : null,
+        same,
+        switched: false,
+        progressPath: null,
+        showPlan: level === 'L2' && plan.length > 0,
+        resumed: true,
+        from: previous.id,
+        prevReason: clip(oneLine(previous.reason || ''), 160),
+      })
+      publishRoute(session.id, record)
+      return base
+    }
+
+    const instruction = buildInstruction({
+      verdict: { level, reason: '', plan },
+      target,
+      worker: roles.worker,
+      same,
+      progressPath,
+      maxSubagents: getNum('maxSubagents', 4),
+    })
+    const record = makeRouteRecord({
+      mode,
+      status: 'ok',
+      level,
+      reason,
+      plan,
+      selection: labelOf(selection),
+      roleName,
+      target: labelOf(target),
+      worker: level === 'L2' ? labelOf(roles.worker) : null,
+      same,
+      switched: !same,
+      progressPath,
+      showPlan: level === 'L2' && plan.length > 0 && getBool('verbose', true),
+      resumed: true,
+      from: previous.id,
+      prevReason: clip(oneLine(previous.reason || ''), 160),
+    })
+    publishRoute(session.id, record, instruction, session.header?.cwd)
+    if (same) return base
+
+    // 恢复后目标模型与当前不同：与常规 L1/L2 流程一致，reject 本轮 → idle 后切模型重投。
+    scheduleRedrive({ agent, signal: payload.signal, fresh, target, sessionId: session.id, recordId: record.id })
+    return { kind: 'reject' }
   }
 
 async function handlePreStep(payload, base) {
@@ -638,18 +806,35 @@ async function handlePreStep(payload, base) {
       return base
     }
 
-    // B. 新的人类输入。先清除本会话上一任务的上下文，避免短消息或跳过评审时沿用旧指令。
+    // B. 新的人类输入。先捕获上一轮路由（断点续接的基础），再清理旧上下文与分流。
     const human = claimed.filter(m => m?.role === 'user' && m?.source?.kind === 'user')
     if (!human.length) return base
     const fresh = human.filter(m => !state.reviewedIds.has(m?.id))
     for (const m of fresh) remember(state.reviewedIds, m.id)
     if (!fresh.length) return base
-    forgetRoute(session.id)
     const text = collectText(fresh).trim()
-    if (!text) return base
     const rawMode = getStr('mode', 'auto')
-    if (rawMode === 'off') return base
-    if (shouldSkip(text)) return base
+    if (rawMode === 'off') {
+      forgetRoute(session.id)
+      return base
+    }
+    if (!text) {
+      forgetRoute(session.id)
+      return base
+    }
+    const skipNow = shouldSkip(text)
+    // 续接指令优先于跳过规则；仅当需要续接恢复或常规评审时才读取会话历史。
+    const resumeCandidate = getBool('resumeRoute', true) && isPureResumeText(text)
+    const previous = (resumeCandidate || !skipNow) ? capturePreviousRoute(session) : null
+    forgetRoute(session.id)
+
+    // C. 续接快速路径：纯续接指令且存在可恢复的上一轮路由 → 直接恢复，不重新评审；
+    //    恢复失败（如角色模型不可用）则退回常规评审流程。
+    if (resumeCandidate && previous) {
+      const restored = await tryResumeRoute({ payload, agent, session, previous, fresh, text, rawMode, base })
+      if (restored !== null) return restored
+    }
+    if (skipNow) return base
 
     const mode = rawMode === 'advice' ? 'advice' : 'auto'
     const selection = payload.modelSelection ?? agent.model?.current?.()
@@ -669,7 +854,8 @@ async function handlePreStep(payload, base) {
       reviewError = new Error('无法解析评审所需模型')
     } else {
       try {
-        const raw = await callReviewer({ agent, signal: payload.signal, timeoutMs, text, selection, roles })
+        const historyText = buildHistoryForReview(session, claimed, previous)
+        const raw = await callReviewer({ agent, signal: payload.signal, timeoutMs, text, selection, roles, historyText })
         verdict = parseVerdict(raw)
       } catch (err) {
         reviewError = err
@@ -786,7 +972,7 @@ async function handlePreStep(payload, base) {
       progressPath,
       showPlan: verdict.level === 'L2' && verdict.plan.length > 0 && verbose,
     })
-    publishRoute(session.id, record, instruction)
+    publishRoute(session.id, record, instruction, session.header?.cwd)
     if (progressError) debug(`${progressError}，保留 L2 路由但按无共享进度文件处理`)
     if (same) return base
 

@@ -48,6 +48,8 @@ function makeHarness(options = {}) {
     minReviewChars: 4,
     progressFile: '.agent-team/PROGRESS.md',
     skipPatterns: '^(继续|好的)$',
+    resumeRoute: true,
+    reviewHistoryTurns: 6,
     ...(options.config || {}),
   }
   const scripts = [...(options.scripts || [{ text: JSON.stringify({ level: 'L0', reason: '直接回答即可', plan: [] }) }])]
@@ -104,6 +106,7 @@ function makeHarness(options = {}) {
       session: {
         id,
         header: { cwd: opts.cwd === undefined ? options.cwd : opts.cwd, origin: opts.origin || 'root' },
+        deriveMessages: opts.deriveMessages || (() => []),
       },
       model: {
         current() { return current },
@@ -537,4 +540,196 @@ test('停用后撤回已发布的路由与指令，重新启用不复活旧记�
   await h.run(h.payload(agent, '请回答问题一，文本足够长'))
   assert.equal(h.calls.length, 2)
   assert.equal(h.record().level, 'L0')
+})
+
+test('断点续接（同模型）：L2 中断后发送「继续任务」直接恢复路由与分工，不重新评审', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-resume-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({
+    cwd: tmp,
+    mainProvider: 'orgp', mainModel: 'orchestrator-model',
+    scripts: [l2],
+  })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent('s-resume')
+  await h.run(h.payload(agent, '请团队并行梳理、实现并验收这个多模块改动'))
+  const first = h.record('s-resume')
+  assert.equal(first.level, 'L2')
+  assert.equal(first.same, true)
+  assert.equal(h.calls.length, 1)
+
+  const p2 = h.payload(agent, '继续任务')
+  const base2 = { kind: 'enter', messages: p2.messages }
+  assert.equal(await h.run(p2, base2), base2)
+  assert.equal(h.calls.length, 1, '续接快速路径不应重新调用评审模型')
+  const rec = h.record('s-resume')
+  assert.equal(rec.resumed, true)
+  assert.equal(rec.from, first.id)
+  assert.notEqual(rec.id, first.id)
+  assert.equal(rec.level, 'L2')
+  assert.equal(rec.plan.length, 2)
+  assert.equal(rec.plan[0].role, '架构师')
+  assert.equal(rec.progressPath, path.join(tmp, '.agent-team', 'PROGRESS.md'))
+  const text = h.routeText('s-resume')
+  assert.match(text, /\[编排指令 · L2 多Agent协作模式/)
+  assert.match(text, /恢复中断前/)
+  assert.match(text, /架构师/)
+  assert.equal(h.selections.length, 0)
+  assert.equal(h.followups.length, 0)
+  assert.equal(fs.existsSync(path.join(tmp, '.agent-team', 'route-state.json')), true)
+})
+
+test('断点续接（需切模型）：恢复 L1 后按拒绝-切换-重投时序完成模型切换', async (t) => {
+  const gate = deferred()
+  const h = makeHarness({ scripts: [l1] })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent('s-switch')
+  agent.whenIdle = () => gate.promise
+  const p1 = h.payload(agent, '请直接完成这个中等复杂度的代码改动')
+  assert.equal((await h.run(p1)).kind, 'reject')
+  const first = h.record('s-switch')
+  assert.equal(first.level, 'L1')
+
+  const p2 = h.payload(agent, '继续')
+  const base2 = { kind: 'enter', messages: p2.messages }
+  assert.equal((await h.run(p2, base2)).kind, 'reject', '续接仍需切换模型时同样走 reject')
+  const rec = h.record('s-switch')
+  assert.equal(rec.resumed, true)
+  assert.equal(rec.from, first.id)
+  assert.equal(rec.level, 'L1')
+  assert.equal(h.calls.length, 1, '续接不重新评审')
+
+  gate.resolve()
+  await waitFor(() => h.followups.length === 1, 'resume followup')
+  assert.deepEqual(h.selections, [{ sessionId: 's-switch', provider: 'workp', model: 'worker-model' }])
+  const followup = h.followups[0].message
+  assert.equal(followup.role, 'user')
+  const p3 = h.payload(agent, '', { messages: [followup] })
+  const base3 = { kind: 'enter', messages: [followup] }
+  assert.equal(await h.run(p3, base3), base3, '重投轮保留续接上下文，不重复评审')
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.record('s-switch').id, rec.id)
+})
+
+test('跨重启续接：新插件实例从 route-state.json 恢复上一轮 L2 路由', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-restart-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h1 = makeHarness({ cwd: tmp, mainProvider: 'orgp', mainModel: 'orchestrator-model', scripts: [l2] })
+  const a1 = h1.makeAgent('s-restart')
+  await h1.run(h1.payload(a1, '请团队并行梳理、实现并验收这个多模块改动'))
+  const first = h1.record('s-restart')
+  assert.equal(first.level, 'L2')
+  h1.dispose()
+
+  const h2 = makeHarness({ cwd: tmp, mainProvider: 'orgp', mainModel: 'orchestrator-model', scripts: [l2] })
+  t.after(() => h2.dispose())
+  const a2 = h2.makeAgent('s-restart')
+  const p2 = h2.payload(a2, '继续任务')
+  const base2 = { kind: 'enter', messages: p2.messages }
+  assert.equal(await h2.run(p2, base2), base2)
+  assert.equal(h2.calls.length, 0, '跨重启恢复不调用评审')
+  const rec = h2.record('s-restart')
+  assert.equal(rec.resumed, true)
+  assert.equal(rec.from, first.id)
+  assert.equal(rec.level, 'L2')
+  assert.equal(rec.plan.length, 2)
+  assert.equal(rec.progressPath, path.join(tmp, '.agent-team', 'PROGRESS.md'))
+})
+
+test('无关消息不误恢复：L2 后发「好的」跳过并撤回卡片，随后「继续」仍可续接', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-skip-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({
+    cwd: tmp,
+    mainProvider: 'orgp', mainModel: 'orchestrator-model',
+    scripts: [l2, l0],
+  })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent('s-skip')
+  await h.run(h.payload(agent, '请团队并行梳理、实现并验收这个多模块改动'))
+  const first = h.record('s-skip')
+  assert.equal(first.level, 'L2')
+
+  await h.run(h.payload(agent, '好的'))
+  assert.equal(h.calls.length, 1, '跳过消息不评审')
+  assert.equal(h.routeText('s-skip'), '')
+  assert.equal(h.record('s-skip'), null)
+
+  await h.run(h.payload(agent, '继续'))
+  assert.equal(h.calls.length, 1, '续接快速路径不评审')
+  const rec = h.record('s-skip')
+  assert.equal(rec.resumed, true)
+  assert.equal(rec.from, first.id)
+  assert.equal(rec.level, 'L2')
+})
+
+test('带历史的评审：非续接消息的评审提示包含会话历史与上一轮路由记录', async (t) => {
+  const history = [
+    { id: 'h1', role: 'user', content: [{ type: 'text', text: '请团队并行梳理、实现并验收这个多模块改动' }] },
+    { id: 'h2', role: 'assistant', content: [{ type: 'text', text: '收到，我先梳理模块边界。' }] },
+  ]
+  const h = makeHarness({
+    mainProvider: 'orgp', mainModel: 'orchestrator-model',
+    scripts: [l2, l0],
+  })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent('s-hist', { deriveMessages: () => history })
+  await h.run(h.payload(agent, '请团队并行梳理、实现并验收这个多模块改动'))
+  assert.equal(h.calls.length, 1)
+  await h.run(h.payload(agent, '请说明另一个无关的普通问答问题'))
+  assert.equal(h.calls.length, 2)
+  const prompt = h.calls[1].messages[0].content[0].text
+  assert.match(prompt, /会话历史（最近几轮/)
+  assert.match(prompt, /梳理模块边界/)
+  assert.match(prompt, /上一轮路由记录/)
+  assert.match(prompt, /L2（多 Agent 协作）/)
+  const rec = h.record('s-hist')
+  assert.equal(rec.level, 'L0')
+  assert.equal(rec.resumed, undefined)
+})
+
+test('历史末尾缺助手回复时，评审提示标注上一轮可能中断', async (t) => {
+  const history = [
+    { id: 'h1', role: 'user', content: [{ type: 'text', text: '请团队并行梳理、实现并验收这个多模块改动' }] },
+  ]
+  const h = makeHarness({
+    mainProvider: 'orgp', mainModel: 'orchestrator-model',
+    scripts: [l0],
+  })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent('s-inter', { deriveMessages: () => history })
+  await h.run(h.payload(agent, '请说明另一个无关的普通问答问题'))
+  const prompt = h.calls[0].messages[0].content[0].text
+  assert.match(prompt, /可能因中断未完成/)
+})
+
+test('关闭断点续接后，「继续任务」按普通消息评审（可降级为 L0）', async (t) => {
+  const h = makeHarness({
+    config: { resumeRoute: false },
+    mainProvider: 'orgp', mainModel: 'orchestrator-model',
+    scripts: [l2, l0],
+  })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent('s-off')
+  await h.run(h.payload(agent, '请团队并行梳理、实现并验收这个多模块改动'))
+  await h.run(h.payload(agent, '继续任务'))
+  assert.equal(h.calls.length, 2, '关闭续接后按常规流程评审')
+  const rec = h.record('s-off')
+  assert.equal(rec.level, 'L0')
+  assert.notEqual(rec.resumed, true)
+})
+
+test('纯续接指令带新内容（如「继续帮我写」）不误走快速路径，交给带历史的评审', async (t) => {
+  const h = makeHarness({
+    mainProvider: 'orgp', mainModel: 'orchestrator-model',
+    scripts: [l2, l0],
+  })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent('s-mixed')
+  await h.run(h.payload(agent, '请团队并行梳理、实现并验收这个多模块改动'))
+  await h.run(h.payload(agent, '继续帮我写一个新的爬虫'))
+  assert.equal(h.calls.length, 2, '带新内容的续接消息应进入常规评审')
+  const rec = h.record('s-mixed')
+  assert.equal(rec.level, 'L0')
+  assert.notEqual(rec.resumed, true)
 })

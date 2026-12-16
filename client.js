@@ -63,6 +63,7 @@ window.__ModuleLoader__.load({
         worker: modelKey(v.workerProvider, v.workerModel),
         verbose: v.verbose !== false,
         autoLog: v.autoLog !== false,
+        resumeRoute: v.resumeRoute !== false,
         maxSubagents: numOr(v.maxSubagents, 4),
         reviewTimeoutMs: numOr(v.reviewTimeoutMs, 45000),
         minReviewChars: numOr(v.minReviewChars, 4),
@@ -86,6 +87,7 @@ window.__ModuleLoader__.load({
       }
       if (draft.verbose !== baseline.verbose) patch.verbose = !!draft.verbose
       if (draft.autoLog !== baseline.autoLog) patch.autoLog = !!draft.autoLog
+      if (draft.resumeRoute !== baseline.resumeRoute) patch.resumeRoute = !!draft.resumeRoute
       if (Number(draft.maxSubagents) !== Number(baseline.maxSubagents)) patch.maxSubagents = Number(draft.maxSubagents)
       if (Number(draft.reviewTimeoutMs) !== Number(baseline.reviewTimeoutMs)) patch.reviewTimeoutMs = Number(draft.reviewTimeoutMs)
       if (Number(draft.minReviewChars) !== Number(baseline.minReviewChars)) patch.minReviewChars = Number(draft.minReviewChars)
@@ -399,6 +401,11 @@ window.__ModuleLoader__.load({
           control: h('input', { type: 'checkbox', checked: !!current.autoLog, disabled: disabled, onChange: toggle('autoLog'), style: Object.assign({}, S.check, { display: 'block', marginLeft: 'auto' }), 'aria-label': '自动写共享进度文件' }),
         }),
         h(Row, {
+          title: '断点续接恢复',
+          desc: '会话因余额不足、断网等中断后，发送「继续 / 接着 / 接续」等续接指令时，自动恢复中断前的路由等级与子 Agent 分工继续推进，而不是按孤立短消息重新评审；与任务无关的新消息（如「你好」）仍会正常重新评审。',
+          control: h('input', { type: 'checkbox', checked: !!current.resumeRoute, disabled: disabled, onChange: toggle('resumeRoute'), style: Object.assign({}, S.check, { display: 'block', marginLeft: 'auto' }), 'aria-label': '断点续接恢复' }),
+        }),
+        h(Row, {
           title: '最大并行子 Agent 数',
           desc: '写入 L2 编排指令中的并行上限（1~12）。',
           control: h('input', { type: 'number', min: 1, max: 12, step: 1, value: current.maxSubagents, disabled: disabled, onChange: num('maxSubagents'), style: S.input, 'aria-label': '最大并行子 Agent 数' }),
@@ -427,7 +434,7 @@ window.__ModuleLoader__.load({
         showMore ? h('div', { style: Object.assign({}, S.card, { marginTop: 10 }) },
           h(Row, {
             title: '跳过评审的文本规则（每行一条正则）',
-            desc: '命中任意一条正则的用户消息不调用评审器，直接由当前模型处理，例如 hi / 谢谢 / 继续。留空 = 不使用自定义规则。注意：若清空并保存，Host 端会使用其默认跳过规则；如需完全禁用跳过，可填写一个不可能匹配的正则如 (?!) 。',
+            desc: '命中任意一条正则的用户消息不调用评审器，直接由当前模型处理，例如 hi / 谢谢。续接指令（继续/接着/接续）会先进入断点续接恢复，只有不存在可恢复路由时才受本规则影响。留空 = 不使用自定义规则。注意：若清空并保存，Host 端会使用其默认跳过规则；如需完全禁用跳过，可填写一个不可能匹配的正则如 (?!) 。',
             first: true,
             control: h('div', { style: { width: 360 } }, h('textarea', {
               value: current.skipPatterns,
@@ -690,6 +697,9 @@ window.__ModuleLoader__.load({
         switched: raw.switched === true,
         progressPath: typeof raw.progressPath === 'string' ? clipField(raw.progressPath, 1000) : null,
         showPlan: raw.showPlan === true,
+        resumed: raw.resumed === true,
+        from: typeof raw.from === 'string' ? clipField(raw.from, 160) : null,
+        prevReason: typeof raw.prevReason === 'string' ? clipField(raw.prevReason, 320) : '',
       }
     }
 
@@ -767,6 +777,19 @@ window.__ModuleLoader__.load({
       var r = record || {}
       var selection = r.selection || '（未知模型）'
       var target = r.target || ''
+      if (r.resumed && (r.level === 'L1' || r.level === 'L2')) {
+        var resumeRole = r.level === 'L2' ? '编排模型' : '工作模型'
+        var resumeLine = r.switched
+          ? ('已从当前模型 ' + selection + ' 切换')
+          : (r.same === true ? '与当前模型相同，沿用当前模型' : '保持当前模型（未切换）')
+        return {
+          badge: r.level + ' · 续接',
+          tone: 'brand',
+          title: r.level === 'L2' ? '续接：恢复多 Agent 协作与分工' : '续接：恢复工作模型单干',
+          lines: ['执行模型：' + (target || selection) + (target ? ('（' + resumeRole + '）') : ''), resumeLine],
+          note: '检测到续接指令，已恢复中断前的路由与分工。' + (r.prevReason ? ' 原任务理由：' + r.prevReason : ''),
+        }
+      }
       if (r.status === 'failed') {
         var failureNote = '评审调用失败，已按 fail-open 策略沿用当前模型，未切换。'
         if (r.error) failureNote += ' 原因：' + r.error

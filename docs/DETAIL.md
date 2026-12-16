@@ -221,3 +221,23 @@ v1.0.0 把路由结论/执行指令作为两条 `role=user, source.kind=better-a
 - `package.json` 升级为 `1.01`，新增 `scripts.test`，发布文件包含 `test/`；`pnpm-lock.yaml` 不需要因 scripts 变更重写。
 - 代码改动位于 `index.mjs`、`client.js`；回归测试位于 `test/host.test.mjs`、`test/client.test.mjs`；改进说明与版本记录位于 `README.md`、`CHANGELOG.md`、`docs/DETAIL.md` 及 `locale/zh.json`、`locale/en.json`。
 - v1.0.0 历史内容（§8–§11 中的旧 notice、24/15/12 项临时断言与配置记录）保留作归档，不是 v1.01 的验证结果。
+
+## 14. v1.2.0：断点续接与历史感知评审（2026-12-16）
+
+### 14.1 需求
+
+会话因余额不足、断网等原因中断后，用户重新进入并发送「继续任务」：旧版只看到一条孤立短消息，命中跳过规则或评审为 L0，中断前的 L2 子 Agent 分工与进度全部失效。期望：纯续接指令命中且存在可恢复路由时，直接恢复中断前的等级与分工；与任务无关的新消息（如「你好」）仍按新任务评审；非续接消息评审时携带最近历史与上一轮路由记录，避免把续接语义误判为 L0。
+
+### 14.2 设计
+
+- **三层恢复来源**（按 `at` 取最新）：内存 `state.reviews`（同一 DSH 进程）→ `.agent-team/route-state.json`（跨 DSH 重启；与 `progressFile` 同目录、按 `sessionId` 归属，仅 `mode!=='advice'` 且 L1/L2、`status='ok'` 的路由随发布落盘）→ `session.deriveMessages()` 历史扫描兜底（按行找 `BA_COLLAB_ROUTE_V1` 前缀的评审记录段，个别运行时若不把路由上下文写入会话消息则此层自然缺失，属可接受降级）。新增配置 `resumeRoute`（默认 true）与 `reviewHistoryTurns`（默认 6，0~20）。
+- **handlePreStep 新顺序**：取 text → 空/停用 → `shouldSkip` 预判 → `isPureResumeText` 预判 → `capturePreviousRoute`（仅当续接候选或需评审时）→ `forgetRoute` → 续接快速路径（`tryResumeRoute`，null 则落到常规评审）→ 跳过返回 → 常规评审（`buildReviewerHistory` 附历史）。
+- **tryResumeRoute**：重新 `resolveRoles`；advice 模式发布仅建议的 resumed 记录（不切换、不建进度文件）；auto 模式复用原 `plan` 与 `progressPath`（`ensureProgressFile` 不覆盖已有文件）、`buildInstruction` 重建执行指令、记录加 `resumed/from/prevReason`；目标角色模型与当前模型相同直接恢复，不同则沿用 §2 的「reject → whenIdle → model.select → followup」重投时序。
+- **历史感知评审**：`reviewerSystemPrompt` 新增「续接与历史规则」；`reviewerUserPrompt` 附 `buildReviewerHistory` 输出——尾部最多 `reviewHistoryTurns` 轮 user/assistant 消息（单条截 300 字符）、上一轮路由记录块（等级/理由/分工/进度文件）、末条为 user 且无助手回复时标注「上一轮可能因中断未完成」。
+- **纯续接判定**（`lib/resume.js`，无 DSH 依赖）：`^(词表)(吧|啊|呀)?[标点空白]*$`（i），词表约 40 个「继续/接着/接续/continue…」变体；词尾出现新内容即不命中（「继续帮我写一个爬虫」走常规评审）。
+
+### 14.3 验证（2026-12-16）
+
+- `node --test --test-isolation=none test/host.test.mjs test/client.test.mjs test/resume.test.mjs` → **33 pass / 0 fail**（Host 19、Client 7、resume 纯函数 7）；`node --check index.mjs client.js lib/resume.js` 通过。
+- 用例覆盖：同模型续接（不重评、写 route-state.json）；需切模型的续接（reject-重投时序、过期 redrive 取消）；跨重启恢复（新实例从 route-state.json 读回、`calls.length===0`）；跳过消息撤回卡片后「继续」仍可续接；带历史评审提示（含会话历史、上一轮路由记录）；历史末尾缺助手回复的中断标注；`resumeRoute=false` 时「继续任务」走常规评审；「继续帮我写一个新的爬虫」不误走快速路径；Client 续接徽标（`L2 · 续接`/`L1 · 续接`）与 `from`/`prevReason` 截断。
+- 沙箱注意：Windows 沙箱内 `node --test` 因子进程 spawn 触发 EPERM（命名管道边界），需 `--test-isolation=none`；沙箱外 `npm test` 正常。

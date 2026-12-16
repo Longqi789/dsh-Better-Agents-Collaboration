@@ -54,6 +54,9 @@ function record(extra = {}) {
     switched: true,
     progressPath: null,
     showPlan: false,
+    resumed: false,
+    from: null,
+    prevReason: '',
     ...extra,
   }
 }
@@ -128,6 +131,7 @@ test('解析有效评审记录、截断展示字段，并拒绝损坏或不完�
   const long = record({
     id: 'id-ok', reason: '理'.repeat(500), error: '错'.repeat(900), selection: '模'.repeat(500),
     target: '目'.repeat(500), worker: '工'.repeat(500), progressPath: 'p'.repeat(1500),
+    from: 'f'.repeat(300), prevReason: 'p'.repeat(500),
     plan: [
       { role: '角'.repeat(100), task: '任'.repeat(500), needs: '需'.repeat(300) },
       null, 'not-an-object', ['not-an-object'],
@@ -141,6 +145,8 @@ test('解析有效评审记录、截断展示字段，并拒绝损坏或不完�
   assert.equal(clipped.target.length, 220)
   assert.equal(clipped.worker.length, 220)
   assert.equal(clipped.progressPath.length, 1000)
+  assert.equal(clipped.from.length, 160)
+  assert.equal(clipped.prevReason.length, 320)
   assert.equal(clipped.plan.length, 6)
   assert.equal(clipped.plan[0].role.length, 80)
   assert.equal(clipped.plan[0].task.length, 300)
@@ -243,6 +249,8 @@ test('展示模型准确区分 L0/L1/L2、仅建议、失败和目标不可用',
     [record({ level: 'L2', target: 'orgp/pro', switched: false, same: true }), ['与当前模型相同，沿用当前模型']],
     [record({ level: 'L2', mode: 'auto', status: 'ok', roleName: '编排模型' }), ['L2 · 多 Agent 协作']],
     [record({ status: 'ok', level: null }), ['未识别', '评审记录不完整']],
+    [record({ level: 'L2', resumed: true, from: 'prev-id', prevReason: '原任务需要多角色协作', target: 'orgp/pro' }), ['L2 · 续接', '恢复多 Agent 协作与分工', '已恢复中断前', '原任务需要多角色协作']],
+    [record({ level: 'L1', resumed: true, target: 'workp/worker-model' }), ['L1 · 续接', '恢复工作模型单干']],
   ]
   for (const [rec, expected] of cases) {
     const view = api.reviewPresentation(rec)

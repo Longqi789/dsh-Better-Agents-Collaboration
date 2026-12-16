@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![DeepSeek Harness](https://img.shields.io/badge/DeepSeek%20Harness-0.3.0--rc.2-1f6feb)
-![Version](https://img.shields.io/badge/version-v1.01-success)
+![Version](https://img.shields.io/badge/version-v1.2.0-success)
 [![GitHub](https://img.shields.io/badge/GitHub-Longqi789%2Fdsh--Better--Agents--Collaboration-181717?logo=github)](https://github.com/Longqi789/dsh-Better-Agents-Collaboration)
 
 > 让 DeepSeek Harness Desktop 的多 Agent 协作从「不主动、不明显」变成「每个任务先评审并及时调用」。
@@ -31,13 +31,15 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 
 - **`mode=advice`（仅建议）**：只给出评审建议与推荐模型，不切换模型、不注入执行指令。
 - **fail-open**：评审超时、抛错、输出无法解析或评审模型未返回正文时，不阻塞任务，沿用当前模型继续执行，并在结果卡中显示【评审未完成】及原因。
-- **跳过**：去除空白后短于 `minReviewChars` 的纯文本、命中 `skipPatterns` 正则的消息（默认包含常见寒暄、确认及「继续」等）、由子 Agent 发起的轮次和工具续步不会触发评审；被跳过的新用户消息不会沿用上一任务的评审卡或内部指令。
+- **跳过**：去除空白后短于 `minReviewChars` 的纯文本、命中 `skipPatterns` 正则的消息（默认包含常见寒暄与确认）、由子 Agent 发起的轮次和工具续步不会触发评审；被跳过的新用户消息不会沿用上一任务的评审卡或内部指令。
+- **断点续接**：会话因余额不足、断网等中断后，发送「继续 / 接着 / 接续」等续接指令时，自动恢复中断前的路由等级与子 Agent 分工继续推进，而不是按孤立短消息重新评审；与任务无关的新消息（如「你好」）仍会正常重新评审。详见下方「断点续接」一节。
 
 ## 功能特性
 
 - **每个新任务主动评审**：监听 `agent/pre-step`（waterfall），仅对 `step=1` 的新用户输入生效，不干扰工具调用续步。
 - **三档模型自动分流**：L0 / L1 / L2 规则写在评审系统提示与路由逻辑中。
-- **设置页可配置**：`设置 → 多Agent协作增强`，15 个配置字段全部热更新，保存即生效。
+- **设置页可配置**：`设置 → 多Agent协作增强`，17 个配置字段全部热更新，保存即生效。
+- **断点续接恢复**：上一轮 L1/L2 路由落盘 `.agent-team/route-state.json`（与共享进度文件同目录）；会话中断或 DSH 重启后发送续接指令，无需重新评审即可恢复原路由、分工与进度文件，结果卡以「L2 · 续接」标识。
 - **只读评审结果卡**：对话中以独立卡片显示是否选择多 Agent、评审理由、实际/建议执行模型；L2 另显示建议分工、子 Agent 建议工作模型与共享进度文件路径。卡片不追加 `role=user` 的结论或指令，不承担输入、发送、切换模型或启动子 Agent 等操作。
 - **共享进度**：L2 任务在会话工作目录下创建 `progressFile`（默认 `.agent-team/PROGRESS.md`），含分工表、产物索引、进度区；`autoLog=true` 时自动记录每个子 Agent 的启动、结束状态与最后摘要。
 - **右侧边栏分工面板**：右侧边栏引导页新增「多Agent分工面板」入口，集中展示评审分工表、子 Agent 实时状态（运行中 / 等待启动 / 已结束）、产物索引与进度区；每 4 秒自动刷新，支持手动刷新、嵌套子 Agent 与空态提示。
@@ -134,6 +136,8 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 | `minReviewChars` | `4` | 去除首尾空白后短于该长度的消息跳过评审（0~500） |
 | `progressFile` | `'.agent-team/PROGRESS.md'` | 共享进度文件路径（相对会话工作目录或绝对路径） |
 | `skipPatterns` | 内置寒暄正则 | 每行一条 / `\|\|` 分隔的正则，命中即跳过评审；写 `(?!)` 可禁用跳过（清空保存则恢复默认） |
+| `resumeRoute` | `true` | 断点续接恢复总开关：续接指令命中且存在可恢复路由时，直接恢复中断前的等级与分工，不重新评审 |
+| `reviewHistoryTurns` | `6` | 评审提示词中携带的最近历史轮数（0~20）；非续接消息评审时附带上轮路由与对话历史，避免把续接误判为 L0 |
 
 ### 自动识别模型的规则
 
@@ -147,7 +151,10 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 ```
 新用户消息 → agent/pre-step (step=1)
    ├─ 跳过规则命中 / enabled=false / 子 Agent 会话 / 工具续步 → 不评审，新任务入口先撤回该会话旧路由上下文
+   ├─ 纯续接指令（继续/接着/接续…）且存在可恢复路由（L1/L2）→ 恢复路由与分工（重新解析角色模型、
+   │     复用原 plan 与进度文件；目标模型不同则 reject + 重投切换），结果卡标记「续接」
    ├─ 调用评审模型（独立 ctx.llm.stream）→ 解析 JSON {level, reason, plan}
+   │    （提示词附带最近几轮会话历史与上一轮路由记录，续接语义不会被当成孤立短消息降级）
    ├─ 写入按会话隔离的动态 systemPrompt.context 段落（供模型使用的内部指令 + 结构化评审记录）
    │    → runtime-context snapshot 持久化；浏览器端以只读结果卡展示，不追加 role=user 消息
    ├─ L0 / advice / 评审失败 / 目标模型不可用 → 当前模型继续本轮
@@ -164,13 +171,33 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 - 进度文件与子 Agent 日志均使用 `node:fs` 同步追加，所有失败都被捕获，不影响主流程。
 - 插件只读取与写入会话工作目录下的进度文件；不发起额外网络请求、不收集遥测。评审调用复用 DSH 已配置的模型渠道（`ctx.llm.stream`）。
 
+## 断点续接（会话中断后恢复）
+
+**问题**：多 Agent 任务（L2）通常由编排模型先分派子 Agent。如果会话因余额不足、断网等原因中断，用户重新进入后发送「继续任务」——旧版插件会把这条短消息当作孤立输入，直接跳过或评审为 L0，中断前的子 Agent 分工与进度全部失效。
+
+**v1.2.0 起的恢复机制**（三层来源，取最新）：
+
+1. **内存**：同一 DSH 进程内，上一轮发布的路由记录直接可用；
+2. **状态文件**：可恢复路由（auto 模式、`status=ok`、L1/L2）随发布写入 `.agent-team/route-state.json`（与 `progressFile` 同目录，按会话 ID 归属），DSH 重启后仍可读取；
+3. **会话历史兜底**：扫描会话消息历史中的最后一条路由记录（`BA_COLLAB_ROUTE_V1` 前缀）。
+
+**行为规则**：
+
+- 纯续接指令（如「继续」「继续任务」「接着干」「接续」「continue」，词尾只允许语气词与标点）命中且存在可恢复路由时：**不重新评审**，直接恢复原等级、分工计划与共享进度文件；目标角色模型与当前模型不同时按常规「reject → 切模型 → 重投」时序切换。结果卡显示「L2 · 续接 / L1 · 续接」与中断前理由。
+- 带新内容的续接消息（如「继续帮我写个爬虫」）、与任务无关的新消息（如「你好」）：不走快速路径，按常规流程评审；此时评审提示词附带最近几轮会话历史与上一轮路由记录，续接语义不会被误判为 L0，无关新话题才会按新任务降级。
+- 恢复后共享进度文件 `PROGRESS.md` 保留原内容（分工表、产物索引、子 Agent 进度），主 Agent 可无缝接续。
+- 设置页「断点续接恢复」开关（`resumeRoute`）可关闭该行为；`reviewHistoryTurns` 控制评审提示词携带的历史轮数。
+
+> 注意：`.agent-team/route-state.json` 是插件内部状态文件，随任务路由更新，请勿手工修改；删除它只影响跨重启续接，不影响插件运行。
+
 ## 仓库结构
 
 | 路径 | 作用 |
 |---|---|
 | `index.mjs` | Host 半侧（纯 ESM）：`Config`、评审调用、路由决策、重投调度、模型解析、动态路由上下文、进度文件、subagent 日志 |
+| `lib/resume.js` | 断点续接纯逻辑（无 DSH 依赖）：续接指令识别、可恢复记录判定、历史路由扫描、评审历史上下文、route-state 文件读写 |
 | `client.js` | 浏览器半侧：`window.__ModuleLoader__.load` lazy-CJS 工厂，注册只读评审结果卡、`settings.section` 设置页与右侧边栏「多Agent分工面板」（仅依赖 `react`） |
-| `test/host.test.mjs` / `test/client.test.mjs` | 使用 `node:test` 的离线回归测试；Host 使用假 ctx/agent/llm，Client 使用极简 React/slot 仿真 |
+| `test/host.test.mjs` / `test/client.test.mjs` / `test/resume.test.mjs` | 使用 `node:test` 的离线回归测试；Host 使用假 ctx/agent/llm，Client 使用极简 React/slot 仿真，resume 为纯函数单测 |
 | `package.json` / `pnpm-lock.yaml` | 包清单与依赖锁定（`@deepseek-ai/schemastery`） |
 | `cordis.patch.yml` | bundle 声明：`insert` 一行 `dsh-Better-Agents-Collaboration` |
 | `icon.svg` | 插件图标（中心编排节点 + 三个子节点） |
@@ -187,6 +214,7 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 - **L1 / L2 判定质量**依赖评审模型的输出稳定性；解析器容忍 ```json 代码块与前后解释文字，并对 `"level":"L1"` 做兜底正则；仍失败则 fail-open 并提示。
 - **评审是独立模型调用**：默认 `maxTokens: 4096`、超时 45000ms；原始评审响应不写入对话历史。插件只把结构化路由记录与模型专用指令放进动态运行时上下文；记录随 runtime-context snapshot 持久化，并由客户端渲染为只读结果卡。推理模型的思考过程会占用输出预算，若所选模型思考链很长，结果卡仍可能显示「评审未完成」，可调高超时或改选评审模型。
 - **切模型只在目标角色模型与当前会话模型不同时发生**，且选择是会话级持久的（见「快速上手」说明）。
+- **断点续接的跨重启恢复依赖 `.agent-team/route-state.json`**：仅 L1/L2 且 auto 模式的路由会落盘；会话没有可用工作目录时不写文件（同进程内恢复不受影响）。历史兜底扫描依赖运行时把路由上下文写入会话消息，个别版本可能不含该内容，属可接受的降级。
 - **侧边栏分工面板的数据来源**：分工表 / 产物索引 / 进度区来自当前会话工作目录下的 `progressFile`（最多显示前 400 行，每 4 秒轮询一次，可点「刷新」）；子 Agent 实时状态来自浏览器端 `useSessions` 中的 `subagentCatalog` 投影与会话运行状态。面板按 Markdown 标题关键词与表格解析进度文件，手工改写成非标准格式的内容可能只显示在进度区。
 - **界面与端到端验证程度**：v1.0.0 的历史实测已完成 L0/L1/L2 评审、模型切换、子 Agent 委派、进度文件与 fail-open；当时设置页、侧边栏分工面板及更新后的路由结论的桌面端视觉验收受 CUA `getApp` 超时限制。v1.01 已用 `node --test test/host.test.mjs test/client.test.mjs` 验证 18 项 Host/Client 回归测试全部通过，并在真实 DSH Desktop 中热重载为 `enabled: true`、`fiberPhase: active`；新结果卡的真实桌面端视觉与交互走查仍未完成，见 [docs/DETAIL.md](docs/DETAIL.md) 第 13 节。如果遇到界面或行为异常，请带 DSH 版本与复现步骤反馈。
 - 本插件使用非公开稳定性承诺的 DSH 插件接口（`agent/pre-step` waterfall、`systemPrompt.context`、`uiConversation` 事件定义、`conversation.chat.node` 插槽、`configForms`、`settings.section`、`window.__ModuleLoader__` 等），DSH 升级后可能需要适配。
@@ -203,4 +231,4 @@ DSH Desktop 已内置 `subagent`、`agent-team` 等多 Agent 能力，但何时�
 
 ## 版本记录
 
-详见 [CHANGELOG.md](CHANGELOG.md)。当前版本：`v1.01`（2026-12-15）。
+详见 [CHANGELOG.md](CHANGELOG.md)。当前版本：`v1.2.0`（2026-12-16）。
