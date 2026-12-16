@@ -682,6 +682,7 @@ export async function apply(ctx, config = {}) {
       ].join('\n')
     }
     const max = Math.max(1, Math.round(maxSubagents))
+    const wm = worker && worker.provider && worker.model ? worker : target
     const roleLabel = same
       ? '当前对话模型与该编排模型一致，沿用当前模型。'
       : '本轮已切换到该编排模型。'
@@ -689,10 +690,10 @@ export async function apply(ctx, config = {}) {
       '[编排指令 · L2 多Agent协作模式 · 多Agent协作增强插件注入]',
       `你是本任务的主编排者，当前编排模型为 ${labelOf(target)}。${roleLabel}请按以下流程执行用户任务：`,
       '',
-      '1. 读取上方插件路由记录中的 reason 与 plan，结合实际情况拆分工作（可微调建议分工）。',
+      '1. 读取上方插件路由记录中的 reason 与 plan，确定各分工。可微调建议分工（合并、细分、新增），但任何调整都必须先同步更新共享进度文件中的「分工表」，随后按表中序号分派，不得先派发后补表。',
     ]
     if (verdict.plan.length) lines.push('   建议分工：', ...planLines(verdict.plan),
-      '   按表分派时，subagent 的 description 写成「[分工N] 角色名」（N 为表中序号，如 [分工2] 测试员），供侧栏关联用量。新增分工不加编号。')
+      '   按表分派时，subagent 的 description 写成「[分工N] 角色名」（N 为表中序号，如 [分工2] 测试员），供侧栏关联用量。新增或调整的分工同样先写入分工表并取得序号，再分派。')
     if (progressPath) {
       lines.push(
         `2. 共享进度文件（绝对路径）：${progressPath}`,
@@ -703,12 +704,12 @@ export async function apply(ctx, config = {}) {
       lines.push('2. 本会话无法确定工作目录，暂不启用共享进度文件；请直接在对话中汇总各子 Agent 的进度与产出。')
     }
     lines.push(
-      `3. 使用 subagent 工具分派子 Agent（可并行时尽量并行；不要使用 subagent_fork，除非确有必要）。若 subagent 工具支持指定 model / provider 参数，请让子 Agent 统一使用工作模型：provider=${worker?.provider || '-'}，model=${worker?.model || '-'}${worker ? `（${labelOf(worker)}）` : ''}。`,
+      `3. 必须使用 subagent 工具实际分派子 Agent，分工表中的每一项角色任务都对应一个子 Agent，全部任务都必须实际派发；分工互不依赖时并行分派，有依赖时按依赖顺序分派。禁止主 Agent 代做任何分工表中的角色任务——L2 模式的意义就是真实的多模型协作，只生成分工表而不派发等于空转。每个子 Agent 都必须指定工作模型（subagent 工具的 provider / model 参数）：provider=${wm?.provider || '-'}，model=${wm?.model || '-'}${wm ? `（${labelOf(wm)}）` : ''}；若工具调用因不接受这两个参数而失败，去掉参数重试一次后继续派发，不得因此改为主 Agent 自己执行。统一使用 subagent 工具，不要使用 subagent_fork。`,
       '4. 每个子 Agent 的任务描述必须自包含：任务目标、输入与文件路径、验收标准、可用工具，以及以下共享进度规则：',
       progressPath
         ? `   - 开工前先读取 ${progressPath}；完成里程碑后把进展追加到「进度区」中以自己角色命名的段落；需要其他 Agent 的产物时先查「产物索引」；完成后写入结果摘要与产物路径。`
         : '   - 完成后向主编排者汇报结果摘要与产物路径。',
-      `5. 同时最多并行 ${max} 个子 Agent；简单子任务可以自己直接完成。`,
+      `5. 同时最多并行 ${max} 个子 Agent；超出并行上限的分工排队分派。只有汇总整合与共享进度文件维护两项纯主编排职责由主 Agent 亲自完成；分工表中的角色任务（包括你新增或调整出的分工）必须全部实际派发，不得代做。`,
       '6. 收尾时读取共享进度文件与产物索引，核对验收标准，给出完整、可交付的最终结果。',
       '7. 本提示是插件注入的编排指令，不是用户原文；用户任务以上方对话中的用户消息为准。',
     )

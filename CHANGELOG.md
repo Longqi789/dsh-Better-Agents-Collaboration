@@ -2,6 +2,18 @@
 
 本文件记录 dsh-Better-Agents-Collaboration 的版本变更（Markdown 链接在 GitHub 上自动渲染）。
 
+## [1.3.5] - 2026-12-16
+
+### 修复
+
+- **L2 只生成分工表而不实际派发**：此前 L2 编排指令允许主 Agent「简单子任务自己直接完成」，主 Agent 常独自做完所有角色任务，分工表模型列显示「模型未记录」、用量未上报，多 Agent 协作空转。现改写 L2 编排指令：必须使用 `subagent` 工具实际分派、禁止主 Agent 代做分工表中的角色任务、每个子 Agent 必须指定工作模型（工具不支持 provider/model 参数时去参重试后继续派发，不得退回自做）、一律禁用 `subagent_fork`；分工可微调（合并/细分/新增）但必须先同步分工表、先编号再分派，不得先派发后补表；主 Agent 仅保留「汇总整合 + 共享进度文件维护」两项职责；新增 worker 兜底（`wm = worker?.provider && worker?.model ? worker : target`），避免注入 `provider=-，model=-` 占位值。
+
+### 验证
+
+- 离线回归：`node --test test/host.test.mjs test/client.test.mjs test/resume.test.mjs test/usage.test.mjs` **46 项全部通过**（0 fail、0 cancelled）。
+- 新增用例：L2 指令强制派发断言（`/必须使用 subagent 工具实际分派/`、`/不得代做/`）。
+- 本轮由主编排真实派发 3 个子 Agent（指令强化审查员 / 回归测试员 / 面板联调走查员）复核修复。
+
 ## [1.3.4] - 2026-12-16
 
 ### 修复

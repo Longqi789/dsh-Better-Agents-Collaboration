@@ -344,6 +344,10 @@ test('L2 初始化进度文件、携带 worker 与可展示的分工，并向模
   assert.match(text, /workp\/worker-model/)
   assert.ok(text.includes(expectedPath))
   assert.match(text, /同时最多并行 4 个子 Agent/)
+  assert.match(text, /必须使用 subagent 工具实际分派/)
+  assert.match(text, /不得代做/)
+  assert.match(text, /每个子 Agent 都必须指定工作模型/)
+  assert.match(text, /不要使用 subagent_fork/)
   assert.deepEqual(h.selections, [{ sessionId: 's-l2', provider: 'orgp', model: 'orchestrator-model' }])
 })
 
