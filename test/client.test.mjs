@@ -394,14 +394,17 @@ const PROGRESS_TEXT = [
   '- 架构师：设计完成',
 ].join('\n')
 
-test('分工表状态：已分派未完成→蓝色「进行中」，已完成→绿色，未分派→待分派', () => {
+test('分工表状态：无派发证据（模型未记录）→「未开始」，运行中→蓝色，已完成→绿色，未分派→待分派', () => {
   const t = api.defaultCopy
   const assignedEmpty = api.rowStatus({ agents: [], status: '', assigned: true, unassigned: false }, t)
-  assert.equal(assignedEmpty.text, '进行中')
-  assert.equal(assignedEmpty.tone, 'brand')
+  assert.equal(assignedEmpty.text, '未开始')
+  assert.equal(assignedEmpty.tone, 'neutral')
   const assignedPending = api.rowStatus({ agents: [], status: '⏳ 待开始', assigned: true }, t)
-  assert.equal(assignedPending.text, '进行中')
-  assert.equal(assignedPending.tone, 'brand')
+  assert.equal(assignedPending.text, '未开始')
+  assert.equal(assignedPending.tone, 'neutral')
+  const brandClaim = api.rowStatus({ agents: [], status: '进行中', assigned: true }, t)
+  assert.equal(brandClaim.text, '未开始', '文件「进行中」声明无子 Agent 证据支撑时按未开始展示')
+  assert.equal(brandClaim.tone, 'neutral')
   const done = api.rowStatus({ agents: [], status: '已完成', assigned: true }, t)
   assert.equal(done.text, '已完成')
   assert.equal(done.tone, 'success')
@@ -424,8 +427,8 @@ test('boardPlan：当前分工行带 assigned；跨会话不合并文件状态�
   assert.equal(rowsCross[0].status, '', '跨会话不合并文件状态')
   assert.equal(rowsCross[1].status, '')
   const stCross = api.rowStatus(rowsCross[0], api.defaultCopy)
-  assert.equal(stCross.text, '进行中')
-  assert.equal(stCross.tone, 'brand')
+  assert.equal(stCross.text, '未开始')
+  assert.equal(stCross.tone, 'neutral')
 
   const same = api.parseProgress(PROGRESS_TEXT.replace('other-session', 'current-session'))
   const rowsSame = api.boardPlan(task, same, 'current-session', [])
@@ -455,6 +458,7 @@ test('刷新反馈：文案与节奏常量（刷新中至少 0.8s，随后刷新
   const t = api.defaultCopy
   assert.equal(t('refreshing'), '刷新中…')
   assert.equal(t('refreshDone'), '刷新完毕')
+  assert.equal(t('notStarted'), '未开始')
   const c = api.constants
   assert.ok(c.REFRESH_MIN_BUSY_MS >= 800, '「刷新中…」最短可见时长应 ≥ 0.8s，避免一闪而过')
   assert.ok(c.REFRESH_DONE_MS >= 1200, '「刷新完毕」停留时长应 ≥ 1.2s，保证可感知')

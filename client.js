@@ -34,7 +34,7 @@ window.__ModuleLoader__.load({
         title: '任务用量', review: '评审', previous: '原评审', lead: '编排', main: '主会话',
         failed: '评审失败', resumed: '续接', advice: '仅建议', unknown: '模型未记录', suggested: '建议',
         pending: '待分派', waiting: '等待上报', missing: '用量未上报', partial: '部分上报',
-        inProgress: '进行中', refreshing: '刷新中…', refreshDone: '刷新完毕',
+        inProgress: '进行中', notStarted: '未开始', refreshing: '刷新中…', refreshDone: '刷新完毕',
         done: '已完成', running: '运行中', stopped: '已中断', error: '失败', external: '外部',
         noPlan: '本次评审未生成分工。', tokens: 'Token', unit: '万 Token',
         guide: '查看评审、编排和各分工的模型、Token 用量与进度', refresh: '刷新用量和共享进度',
@@ -45,7 +45,7 @@ window.__ModuleLoader__.load({
         title: 'Task usage', review: 'Review', previous: 'Original review', lead: 'Orchestration', main: 'Main session',
         failed: 'Review failed', resumed: 'Resumed', advice: 'Advice only', unknown: 'Model unavailable', suggested: 'Suggested',
         pending: 'Unassigned', waiting: 'Awaiting usage', missing: 'Usage not reported', partial: 'Partial usage',
-        inProgress: 'In progress', refreshing: 'Refreshing…', refreshDone: 'Refreshed',
+        inProgress: 'In progress', notStarted: 'Not started', refreshing: 'Refreshing…', refreshDone: 'Refreshed',
         done: 'Completed', running: 'Running', stopped: 'Interrupted', error: 'Failed', external: 'External',
         noPlan: 'No roles in this review.', tokens: 'tokens', unit: '× 10,000 tokens',
         guide: 'View models, token usage and progress for each role, review and orchestration', refresh: 'Refresh usage and shared progress',
@@ -707,10 +707,14 @@ window.__ModuleLoader__.load({
     function rowStatus(row, t) {
       var list = row.agents
       if (!list.length) {
-        if (row.status && !isPendingStatus(row.status)) return { text: row.status, tone: toneOfStatus(row.status) }
+        if (row.status && !isPendingStatus(row.status)) {
+          var tone = toneOfStatus(row.status)
+          // 文件里的「进行中/运行中」类声明（brand 色）若无子 Agent 证据（模型未记录）支撑，按未开始/待分派展示。
+          if (tone !== 'brand') return { text: row.status, tone: tone }
+        }
         if (row.unassigned) return { text: t('unlinked'), tone: 'neutral' }
-        // 来自当前路由分工（已分派）→ 进行中（蓝色）；纯文件行 → 待分派。
-        if (row.assigned) return { text: t('inProgress'), tone: 'brand' }
+        // 来自当前路由分工但尚无派发证据（无子 Agent、模型未记录）→ 未开始；纯文件行 → 待分派。
+        if (row.assigned) return { text: t('notStarted'), tone: 'neutral' }
         return { text: t('pending'), tone: 'neutral' }
       }
       var states = list.map(function (a) { return subStatusOf(a, t) })
@@ -1117,10 +1121,14 @@ window.__ModuleLoader__.load({
       var phaseState = React.useState('idle')
       var phase = phaseState[0]
       var setPhase = phaseState[1]
-      var mounted = true
+      // unmounted 只在组件真正卸载时置位（由下方 [] 依赖的 effect 负责）。之前把置位挂在
+      // [tick] 依赖的读取 effect 清理里，手动刷新一触发依赖变化就把它置 false 且无人复位，
+      // 后续计时器全部不落地 → 按钮永远卡在「刷新中…」。
+      var unmounted = false
       var busyTimer = null
       var doneTimer = null
       var manualStartedAt = 0
+      React.useEffect(function () { return function () { unmounted = true; clearRefreshTimers() } }, [])
       function clearRefreshTimers() {
         if (busyTimer) { clearTimeout(busyTimer); busyTimer = null }
         if (doneTimer) { clearTimeout(doneTimer); doneTimer = null }
@@ -1136,28 +1144,44 @@ window.__ModuleLoader__.load({
       function finishRefresh() {
         if (phase !== 'busy' && !manualStartedAt) return
         clearRefreshTimers()
-        if (!manualStartedAt) { if (mounted) setPhase('idle'); return }
+        if (!manualStartedAt) { if (!unmounted) setPhase('idle'); return }
         var elapsed = Date.now() - manualStartedAt
         busyTimer = setTimeout(function () {
           busyTimer = null
           manualStartedAt = 0
-          if (!mounted) return
+          if (unmounted) return
           setPhase('done')
-          doneTimer = setTimeout(function () { doneTimer = null; if (mounted) setPhase('idle') }, REFRESH_DONE_MS)
+          doneTimer = setTimeout(function () { doneTimer = null; if (!unmounted) setPhase('idle') }, REFRESH_DONE_MS)
         }, Math.max(0, REFRESH_MIN_BUSY_MS - elapsed))
       }
 
-      // 首次挂载、出现新子会话或手动刷新时才补读缺少的投影。后续由 DSH 推送，不轮询用量。
+      // 挂载/新子会话/手动刷新时补读缺少的投影；仍有缺量（用量未上报）时按面板节奏持续补读，
+      // 补齐后自动停止轮询，任务结束后最终用量能自行落到面板上。
       var missingIds = subagents.filter(function (a) { return !a.external && !a.usage && !a.unavailable }).map(function (a) { return a.id })
       var missingKey = JSON.stringify(missingIds)
       React.useEffect(function () {
         var api = props.pluginCtx && props.pluginCtx.sessions
         if (!api || !sessionId || typeof api.refreshProjections !== 'function') return
+        var alive = true
+        var forced = tick > 0
         function refresh(id) {
           try { Promise.resolve(api.refreshProjections(id)).catch(function () {}) } catch (e) { /* 旧客户端降级 */ }
         }
-        if (projected === undefined || tick) refresh(sessionId)
-        subagents.forEach(function (a) { if (!a.external && (tick || !a.usage)) refresh(a.id) })
+        function refreshAll() {
+          var first = forced
+          forced = false
+          if (projected === undefined || first) refresh(sessionId)
+          subagents.forEach(function (a) { if (!a.external && !a.unavailable && (first || !a.usage)) refresh(a.id) })
+        }
+        refreshAll()
+        var timer = null
+        function schedule() {
+          if (!alive) return
+          if (projected !== undefined && !missingIds.length) return
+          timer = setTimeout(function () { refreshAll(); schedule() }, PANEL_POLL_MS)
+        }
+        schedule()
+        return function () { alive = false; if (timer) clearTimeout(timer) }
       }, [sessionId, tick, missingKey])
 
       React.useEffect(function () {
@@ -1210,7 +1234,7 @@ window.__ModuleLoader__.load({
         }
         load(true)
         var timer = setInterval(function () { load(false) }, PANEL_POLL_MS)
-        return function () { alive = false; mounted = false; clearInterval(timer); clearRefreshTimers() }
+        return function () { alive = false; clearInterval(timer) }
       }, [sessionId, progressFile, tick])
 
       var parsed = parseProgress(file.text)

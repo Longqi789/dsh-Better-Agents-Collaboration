@@ -176,6 +176,13 @@ L1 执行指令要求：直接独立完成、不要调用 subagent / subagent_fo
 - **客户端状态映射（`client.js`）**：`boardPlan` 为来自当前路由分工的行打 `assigned: true`；`rowStatus` 依次判定：有子 Agent 证据 → 实时状态（运行中蓝 / 已完成绿 / 失败红）；文件中有真实进展（已完成 / 失败 / 阻塞等，`isPendingStatus` 排除「⏳ 待开始 / 待定 / 待分派 / 未开始」等占位词）→ 直接展示；已分派但无进展 → **蓝框蓝字「进行中」**（`tone: 'brand'`）；无法唯一关联的子 Agent 证据 → 灰字「未关联」；纯文件行无进展 → 灰字「待分派」。
 - **刷新反馈**：面板新增 `idle → busy → done` 三态。初始读取与手动刷新期间按钮显示「刷新中…」并禁用；手动刷新读取结束后保证「刷新中…」可见至少 `REFRESH_MIN_BUSY_MS`（900ms），随后显示「刷新完毕」`REFRESH_DONE_MS`（1500ms）再恢复为「刷新」，避免快速读取时反馈一闪而过；读取成功、失败、文件缺失均走同一节奏。自动轮询与初始挂载不触发「刷新完毕」阶段，避免每 4 秒闪字。组件卸载或再次点击时清理未决计时器。
 
+### 10.7 v1.3.3：刷新按钮卡死、「未开始」状态与用量自动补齐
+
+- **背景问题**：v1.3.2 的三态刷新把挂载标志 `mounted` 放在 `[sessionId, progressFile, tick]` 依赖的读取 effect 清理函数里置 false；手动刷新触发 tick 变化即置 false 且无人复位，`finishRefresh` 的两个计时器全部 no-op，按钮永远停在「刷新中…」。同时分工行没有子 Agent 证据时模型列显示「模型未记录」而状态却显示蓝色「进行中」；任务结束后缺量（用量未上报）不再补读，模型与用量不自行落地。
+- **刷新修复（`client.js`）**：`mounted` 改为 `unmounted`，由独立 `React.useEffect(() => () => { unmounted = true; clearRefreshTimers() }, [])` 在组件真正卸载时置位；读取 effect 的清理仅 `alive = false; clearInterval(timer)`。三态节奏不变（「刷新中…」≥900ms →「刷新完毕」1500ms → 恢复）。
+- **状态映射**：`rowStatus` 无子 Agent 证据时，文件中的品牌色声明（进行中 / 运行中）不再直显；来自当前路由分工但尚无派发证据的行 → 「未开始」（`notStarted`，zh 未开始 / en Not started，中性灰），纯文件行 → 「待分派」。有子 Agent 证据仍按实时状态（运行中蓝 / 已完成绿 / 失败红）。
+- **用量自动补齐**：投影补读 effect 在 `projected === undefined || missingIds.length`（仍有缺量）时按 `PANEL_POLL_MS` 持续重试 `refreshProjections`，补齐后自动停止轮询；手动刷新（tick>0）时该轮首补强制刷新全部子会话，之后只补缺量。
+
 ## 11. 验证后修复（2026-12-15，并入 v1.0.0 的历史记录）
 
 第二轮独立审查（需求梳理 + Host/客户端代码审查）后修复并回归：
