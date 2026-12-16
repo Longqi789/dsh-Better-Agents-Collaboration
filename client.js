@@ -24,6 +24,9 @@ window.__ModuleLoader__.load({
     var PROGRESS_FALLBACK = '.agent-team/PROGRESS.md'
     var PROGRESS_MAX_LINES = 400
     var PANEL_POLL_MS = 4000
+    // 手动刷新反馈节奏：「刷新中…」至少停留 0.9 秒，之后显示「刷新完毕」1.5 秒再恢复，避免一闪而过。
+    var REFRESH_MIN_BUSY_MS = 900
+    var REFRESH_DONE_MS = 1500
     var USAGE_KEY = 'betterAgentsUsage'
     var USAGE_NS = NS + '.usage'
     var USAGE_COPY = {
@@ -31,7 +34,7 @@ window.__ModuleLoader__.load({
         title: '任务用量', review: '评审', previous: '原评审', lead: '编排', main: '主会话',
         failed: '评审失败', resumed: '续接', advice: '仅建议', unknown: '模型未记录', suggested: '建议',
         pending: '待分派', waiting: '等待上报', missing: '用量未上报', partial: '部分上报',
-        inProgress: '进行中', refreshing: '刷新中…',
+        inProgress: '进行中', refreshing: '刷新中…', refreshDone: '刷新完毕',
         done: '已完成', running: '运行中', stopped: '已中断', error: '失败', external: '外部',
         noPlan: '本次评审未生成分工。', tokens: 'Token', unit: '万 Token',
         guide: '查看评审、编排和各分工的模型、Token 用量与进度', refresh: '刷新用量和共享进度',
@@ -42,7 +45,7 @@ window.__ModuleLoader__.load({
         title: 'Task usage', review: 'Review', previous: 'Original review', lead: 'Orchestration', main: 'Main session',
         failed: 'Review failed', resumed: 'Resumed', advice: 'Advice only', unknown: 'Model unavailable', suggested: 'Suggested',
         pending: 'Unassigned', waiting: 'Awaiting usage', missing: 'Usage not reported', partial: 'Partial usage',
-        inProgress: 'In progress', refreshing: 'Refreshing…',
+        inProgress: 'In progress', refreshing: 'Refreshing…', refreshDone: 'Refreshed',
         done: 'Completed', running: 'Running', stopped: 'Interrupted', error: 'Failed', external: 'External',
         noPlan: 'No roles in this review.', tokens: 'tokens', unit: '× 10,000 tokens',
         guide: 'View models, token usage and progress for each role, review and orchestration', refresh: 'Refresh usage and shared progress',
@@ -1110,9 +1113,39 @@ window.__ModuleLoader__.load({
       var tickState = React.useState(0)
       var tick = tickState[0]
       var setTick = tickState[1]
-      var busyState = React.useState(false)
-      var busy = busyState[0]
-      var setBusy = busyState[1]
+      // 刷新反馈三态：idle → busy（「刷新中…」）→ done（「刷新完毕」）→ idle。仅手动刷新走完整节奏。
+      var phaseState = React.useState('idle')
+      var phase = phaseState[0]
+      var setPhase = phaseState[1]
+      var mounted = true
+      var busyTimer = null
+      var doneTimer = null
+      var manualStartedAt = 0
+      function clearRefreshTimers() {
+        if (busyTimer) { clearTimeout(busyTimer); busyTimer = null }
+        if (doneTimer) { clearTimeout(doneTimer); doneTimer = null }
+      }
+      function startManualRefresh() {
+        if (phase === 'busy') return
+        clearRefreshTimers()
+        manualStartedAt = Date.now()
+        setPhase('busy')
+        setTick(function (n) { return n + 1 })
+      }
+      // 手动刷新读取结束：保证「刷新中…」可见至少 REFRESH_MIN_BUSY_MS，随后「刷新完毕」停留 REFRESH_DONE_MS 再恢复。
+      function finishRefresh() {
+        if (phase !== 'busy' && !manualStartedAt) return
+        clearRefreshTimers()
+        if (!manualStartedAt) { if (mounted) setPhase('idle'); return }
+        var elapsed = Date.now() - manualStartedAt
+        busyTimer = setTimeout(function () {
+          busyTimer = null
+          manualStartedAt = 0
+          if (!mounted) return
+          setPhase('done')
+          doneTimer = setTimeout(function () { doneTimer = null; if (mounted) setPhase('idle') }, REFRESH_DONE_MS)
+        }, Math.max(0, REFRESH_MIN_BUSY_MS - elapsed))
+      }
 
       // 首次挂载、出现新子会话或手动刷新时才补读缺少的投影。后续由 DSH 推送，不轮询用量。
       var missingIds = subagents.filter(function (a) { return !a.external && !a.usage && !a.unavailable }).map(function (a) { return a.id })
@@ -1132,30 +1165,30 @@ window.__ModuleLoader__.load({
         function load(initial) {
           var api = resolveFilesApi(props.pluginCtx)
           if (!api) {
-            if (alive) setBusy(false)
+            if (alive) finishRefresh()
             if (alive) setFile(function (prev) { return Object.assign({}, prev, { status: 'error', error: '当前客户端未提供文件读取服务（remote.workspaceFiles 不可用）。' }) })
             return
           }
           if (!sessionId) {
-            if (alive) setBusy(false)
+            if (alive) finishRefresh()
             if (alive) setFile(function (prev) { return Object.assign({}, prev, { status: 'error', error: '未找到当前会话，无法定位工作目录。' }) })
             return
           }
           if (initial && alive) {
-            setBusy(true)
+            if (phase !== 'busy') setPhase('busy')
             setFile(function (prev) { return Object.assign({}, prev, { status: prev.text ? prev.status : 'loading', error: '' }) })
           }
           var pending
           try {
             pending = Promise.resolve(api.read(sessionId, progressFile, { offset: 1, limit: PROGRESS_MAX_LINES }))
           } catch (err) {
-            if (alive) setBusy(false)
+            if (alive) finishRefresh()
             if (alive) setFile(function (prev) { return Object.assign({}, prev, { status: 'error', error: String(err && err.message || err) }) })
             return
           }
           pending.then(function (res) {
             if (!alive) return
-            setBusy(false)
+            finishRefresh()
             if (res && res.ok === false) {
               var e = res.error || {}
               var code = String(e.code || '')
@@ -1171,13 +1204,13 @@ window.__ModuleLoader__.load({
             setFile({ status: 'ready', text: String(v.text || ''), abs: String(v.absolutePath || ''), version: String(v.version || ''), error: '', at: Date.now(), truncated: v.eof === false })
           }, function (err) {
             if (!alive) return
-            setBusy(false)
+            finishRefresh()
             setFile(function (prev) { return Object.assign({}, prev, { status: prev.text ? 'ready' : 'error', error: String(err && err.message || err), at: Date.now() }) })
           })
         }
         load(true)
         var timer = setInterval(function () { load(false) }, PANEL_POLL_MS)
-        return function () { alive = false; clearInterval(timer) }
+        return function () { alive = false; mounted = false; clearInterval(timer); clearRefreshTimers() }
       }, [sessionId, progressFile, tick])
 
       var parsed = parseProgress(file.text)
@@ -1187,7 +1220,7 @@ window.__ModuleLoader__.load({
 
       var header = h('div', { style: B.head },
         h('h1', { style: B.title }, '多Agent分工面板'),
-        h('button', { type: 'button', style: B.btn, title: t('refresh'), disabled: busy, onClick: function () { if (!busy) setTick(function (n) { return n + 1 }) } }, busy ? t('refreshing') : '刷新')
+        h('button', { type: 'button', style: B.btn, title: t('refresh'), disabled: phase === 'busy', onClick: startManualRefresh }, phase === 'busy' ? t('refreshing') : (phase === 'done' ? t('refreshDone') : '刷新'))
       )
 
       var sourceInfo = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
@@ -1465,7 +1498,7 @@ window.__ModuleLoader__.load({
       reviewConversationDefinition: reviewConversationDefinition,
       SettingsSection: SettingsSection,
       resolveFilesApi: resolveFilesApi,
-      constants: { TAB_ID: TAB_ID, TAB_KIND: TAB_KIND, PROGRESS_FALLBACK: PROGRESS_FALLBACK, PROGRESS_MAX_LINES: PROGRESS_MAX_LINES, PANEL_POLL_MS: PANEL_POLL_MS, ROUTE_CONTEXT_NAME: ROUTE_CONTEXT_NAME, ROUTE_RECORD_PREFIX: ROUTE_RECORD_PREFIX, REVIEW_KIND: REVIEW_KIND, REVIEW_ID_PREFIX: REVIEW_ID_PREFIX },
+      constants: { TAB_ID: TAB_ID, TAB_KIND: TAB_KIND, PROGRESS_FALLBACK: PROGRESS_FALLBACK, PROGRESS_MAX_LINES: PROGRESS_MAX_LINES, PANEL_POLL_MS: PANEL_POLL_MS, REFRESH_MIN_BUSY_MS: REFRESH_MIN_BUSY_MS, REFRESH_DONE_MS: REFRESH_DONE_MS, ROUTE_CONTEXT_NAME: ROUTE_CONTEXT_NAME, ROUTE_RECORD_PREFIX: ROUTE_RECORD_PREFIX, REVIEW_KIND: REVIEW_KIND, REVIEW_ID_PREFIX: REVIEW_ID_PREFIX },
     }
     return module.exports
   },

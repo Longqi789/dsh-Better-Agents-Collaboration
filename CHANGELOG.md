@@ -2,6 +2,17 @@
 
 本文件记录 dsh-Better-Agents-Collaboration 的版本变更（Markdown 链接在 GitHub 上自动渲染）。
 
+## [1.3.2] - 2026-12-16
+
+### 改进
+
+- **刷新反馈节奏**：手动刷新改为三态节奏——点击后「刷新中…」至少停留 0.9 秒（读取瞬间完成也不一闪而过），随后显示「刷新完毕」1.5 秒，再恢复为「刷新」；期间按钮保持禁用、可感知刷新确实执行了。初始加载与 4 秒自动轮询不触发「刷新完毕」节奏。
+
+### 验证
+
+- 离线回归：`node --test --test-isolation=none test/host.test.mjs test/client.test.mjs test/resume.test.mjs test/usage.test.mjs` **45 项全部通过**（0 fail、0 cancelled）。
+- 新增用例：刷新文案（`refreshDone` = 刷新完毕）与节奏常量（最短「刷新中」≥ 0.8s、「刷新完毕」≥ 1.2s）断言。
+
 ## [1.3.1] - 2026-12-16
 
 ### 修复

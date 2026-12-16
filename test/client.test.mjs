@@ -448,3 +448,14 @@ test('boardPlan：当前分工行带 assigned；跨会话不合并文件状态�
   const stPlaceholder = api.rowStatus(rowsPlaceholder[0], api.defaultCopy)
   assert.equal(stPlaceholder.text, '待分派', '占位状态不冒充进展')
 })
+
+// ───────── 刷新反馈节奏（v1.3.2） ─────────
+
+test('刷新反馈：文案与节奏常量（刷新中至少 0.8s，随后刷新完毕至少 1.2s）', () => {
+  const t = api.defaultCopy
+  assert.equal(t('refreshing'), '刷新中…')
+  assert.equal(t('refreshDone'), '刷新完毕')
+  const c = api.constants
+  assert.ok(c.REFRESH_MIN_BUSY_MS >= 800, '「刷新中…」最短可见时长应 ≥ 0.8s，避免一闪而过')
+  assert.ok(c.REFRESH_DONE_MS >= 1200, '「刷新完毕」停留时长应 ≥ 1.2s，保证可感知')
+})
