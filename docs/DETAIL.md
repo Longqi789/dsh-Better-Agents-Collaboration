@@ -339,7 +339,7 @@ v1.0.0 把路由结论/执行指令作为两条 `role=user, source.kind=better-a
   - `src/index.ts:298-300`：委派工具在 `modelSelection: true` 且携带显式路由字段时才读 `ctx.get('subagentModelSelection')?.allowedRoutes()`。
   - `src/model-selection.ts:126-175`：`requestedAgentOptions` / `assertAllowedModelSelection`——设置关闭（`policy === undefined`）时显式选择仅允许父 Agent 当前路由，报错附加 `; while subagent model selection is disabled, explicit selection is limited to the parent route`；设置开启时要求 `provider`+`model` 精确落在 `allowedRoutes()` 内，否则抛 `MODEL_ROUTE_NOT_ALLOWED`（报错文案出处 `:170-174`，附 `ROUTE_DISCOVERY_HINT`，定义在 `:110`）。
   - `src/list-models.ts:64-69`：无参发现取 `llm.listProviders()` 与策略路由的交集，交集为空返回 `(no LLM providers)`；`list-models.ts:74/87` 提供者/路由级同文案报错。
-- **根因**：`C:\Users\l1904\.dsh\profiles\desktop\cordis.patch.yml`（旧 430-440 行）的 `subagent-model-selection-settings` 行虽已 `enabled: true`，但 `allowedModels` 的 provider 是过期 id `ds4`；运行中 DeepSeek API 渠道注册的 provider id 是 `deepseek-official`（`@deepseek-ai\dsh-llm-deepseek-api-key\src\index.ts:20` `const PROVIDER = 'deepseek-official'`，经 `registerConfigurableProviders` 注册），且注册模型为 `deepseek-flash` / `deepseek-v4-pro`（profile 同文件 llm-deepseek 条目 `models`）。策略路由与注册提供方无交集 → 上述两个症状同时出现。
+- **根因**：`$DSH_HOME\profiles\desktop\cordis.patch.yml`（旧 430-440 行）的 `subagent-model-selection-settings` 行虽已 `enabled: true`，但 `allowedModels` 的 provider 是过期 id `ds4`；运行中 DeepSeek API 渠道注册的 provider id 是 `deepseek-official`（`@deepseek-ai\dsh-llm-deepseek-api-key\src\index.ts:20` `const PROVIDER = 'deepseek-official'`，经 `registerConfigurableProviders` 注册），且注册模型为 `deepseek-flash` / `deepseek-v4-pro`（profile 同文件 llm-deepseek 条目 `models`）。策略路由与注册提供方无交集 → 上述两个症状同时出现。
 
 ### 16.2 修复与生效方式
 
