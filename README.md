@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![DeepSeek Harness](https://img.shields.io/badge/DeepSeek%20Harness-0.3.0--rc.2-1f6feb)
-![Version](https://img.shields.io/badge/version-v1.3.0-success)
+![Version](https://img.shields.io/badge/version-v1.0.0-success)
 [![GitHub](https://img.shields.io/badge/GitHub-Longqi789%2Fdsh--Better--Agents--Collaboration-181717?logo=github)](https://github.com/Longqi789/dsh-Better-Agents-Collaboration)
 
 > 让 DeepSeek Harness Desktop 的多 Agent 协作从「不主动、不明显」变成「每个任务先评审并及时调用」。
@@ -266,4 +266,6 @@ DSH 0.3.x 起，`subagent` 工具是否接受显式 `provider` / `model` 入参�
 
 ## 版本记录
 
-详见 [CHANGELOG.md](CHANGELOG.md)。当前版本：`v1.3.0`（2026-12-16）。
+详见 [CHANGELOG.md](CHANGELOG.md)。当前版本：`v1.0.0`（写作 1.00，2026-12-16；项目尚未正式发布，开发期 1.1.x–1.3.x 迭代编号已全部并入 1.0.0 基线）。
+
+**版本规则**（2026-12-16 起）：小更新（修复、小改进）修订位 +1 —— 1.0.1（写作 1.01）、1.0.2（写作 1.02）……；大更新（架构改动或其他重大更新）次版本位 +1 —— 1.1.0（写作 1.1），其后的小更新依次 1.1.1（写作 1.11）、1.1.2（写作 1.12）……
