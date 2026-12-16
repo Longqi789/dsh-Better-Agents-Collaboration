@@ -876,6 +876,35 @@ test('同会话续接：保留子 Agent 已写状态，不重置为进行中', a
   assert.match(updated, /\| 2 \| 验收者 \| 复核实现并运行回归测试 \| 已完成 \|/, '同会话续接保留已完成状态')
 })
 
+test('同会话开启新一轮 L2（非续接）：上一轮「已完成」不沿用，按当前分工重建为「进行中」', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-round-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const h = makeHarness({
+    cwd: tmp,
+    mainProvider: 'orgp', mainModel: 'orchestrator-model',
+    scripts: [l2, l2],
+  })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent('s-round')
+  await h.run(h.payload(agent, '请团队并行梳理、实现并验收这个多模块改动'))
+  const file = path.join(tmp, '.agent-team', 'PROGRESS.md')
+  let text = fs.readFileSync(file, 'utf8')
+  text = text
+    .replace(/\| 1 \| 架构师 \| [^|]* \| [^|]* \|/, '| 1 | 架构师 | 梳理模块边界与实施顺序 | 已完成 |')
+    .replace(/\| 2 \| 验收者 \| [^|]* \| [^|]* \|/, '| 2 | 验收者 | 复核实现并运行回归测试 | 已完成 |')
+    + '\n- 架构师：第一轮已收尾\n'
+  fs.writeFileSync(file, text, 'utf8')
+
+  // 同一会话的下一轮是新的 L2 评审（不是「继续任务」续接），分工表必须按当前计划重置
+  await h.run(h.payload(agent, '请再团队并行梳理并实现一个新的多模块改动'))
+  const updated = fs.readFileSync(file, 'utf8')
+  assert.match(updated, /会话 ID：s-round/)
+  assert.match(updated, /\| 1 \| 架构师 \| 梳理模块边界与实施顺序 \| 进行中 \|/, '新一轮不沿用上一轮已完成状态')
+  assert.match(updated, /\| 2 \| 验收者 \| 复核实现并运行回归测试 \| 进行中 \|/)
+  assert.doesNotMatch(updated, /\| [12] \| [^|]+ \| [^|]+ \| 已完成 \|/)
+  assert.match(updated, /架构师：第一轮已收尾/, '进度区历史记录保留')
+})
+
 test('subagent/start 与 subagent/end 按真实事件形状 + 父会话 subagentCatalog 的 [分工N] label 更新分工表', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ba-collab-row-'))
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))

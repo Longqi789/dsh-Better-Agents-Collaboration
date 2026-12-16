@@ -419,7 +419,7 @@ test('分工表状态：无派发证据（模型未记录）→「未开始」�
 })
 
 test('boardPlan：当前分工行带 assigned；跨会话以 task.plan 为准不合并文件状态，同会话以文件分工表为准', () => {
-  const task = { kind: 'task', plan: [{ role: '架构师', task: '设计模块' }, { role: '验收者', task: '跑回归' }], childIds: [] }
+  const task = { kind: 'task', id: 'r1', status: 'ok', level: 'L2', advice: false, plan: [{ role: '架构师', task: '设计模块' }, { role: '验收者', task: '跑回归' }], childIds: [] }
   const cross = api.parseProgress(PROGRESS_TEXT)
   const rowsCross = api.boardPlan(task, cross, 'current-session', [])
   assert.equal(rowsCross.length, 2)
@@ -440,23 +440,18 @@ test('boardPlan：当前分工行带 assigned；跨会话以 task.plan 为准不
   assert.equal(stSame.text, '已完成')
   assert.equal(stSame.tone, 'success')
 
+  // 没有本轮任务投影（未评审 / 投影未到）时，不回退到共享进度文件里的历史分工表。
   const fileRows = api.boardPlan(null, same, 'current-session', [])
-  assert.equal(fileRows.length, 2)
-  assert.equal(fileRows[0].assigned, false)
-  const stFile = api.rowStatus(fileRows[0], api.defaultCopy)
-  assert.equal(stFile.text, '已完成')
-  assert.equal(stFile.tone, 'success')
-
-  const pendingText = same.text ? '' : PROGRESS_TEXT.replace('other-session', 'current-session')
-    .replace('| 1 | 架构师 | 设计模块 | 已完成 |', '| 1 | 架构师 | 设计模块 | ⏳ 待开始 |')
-  const rowsPlaceholder = api.boardPlan(null, api.parseProgress(pendingText), 'current-session', [])
-  const stPlaceholder = api.rowStatus(rowsPlaceholder[0], api.defaultCopy)
-  assert.equal(stPlaceholder.text, '待分派', '占位状态不冒充进展')
+  assert.equal(fileRows.length, 0, '无本轮任务投影时不展示历史文件分工表')
+  assert.match(api.planEmptyNote(null), /还没有进行评审/)
 })
 
 test('boardPlan：同会话文件分工表非空时以文件为准（主编排改名重排后行来自文件、assigned 保持）', () => {
   const task = {
     kind: 'task',
+    status: 'ok',
+    level: 'L2',
+    advice: false,
     plan: [
       { role: '架构师', task: '设计模块' },
       { role: '验收者', task: '跑回归' },
@@ -505,6 +500,9 @@ test('boardPlan：同会话文件分工表非空时以文件为准（主编排�
 test('boardPlan：同会话文件分工表为空时回落 task.plan，跨会话仍以 task.plan 为准', () => {
   const task = {
     kind: 'task',
+    status: 'ok',
+    level: 'L2',
+    advice: false,
     plan: [{ role: '架构师', task: '设计模块' }],
     childIds: [],
   }
@@ -531,6 +529,36 @@ test('boardPlan：同会话文件分工表为空时回落 task.plan，跨会话�
   assert.equal(rowsCross[0].role, '架构师', '跨会话仍以 task.plan 为准，不受文件影响')
   assert.equal(rowsCross[0].status, '')
   assert.equal(rowsCross[0].assigned, true)
+})
+
+test('boardPlan：新一轮为 L1/L0/评审失败/目标不可用/仅建议时不回显上一轮 L2 的分工表（按当前回合展示）', () => {
+  const sameFile = api.parseProgress(PROGRESS_TEXT.replace('other-session', 'current-session'))
+  const l1Task = { kind: 'task', id: 'r2', status: 'ok', level: 'L1', advice: false, plan: [], childIds: [] }
+  assert.equal(api.boardPlan(l1Task, sameFile, 'current-session', []).length, 0, 'L1 新一轮不得显示上一轮 L2 留在进度文件里的分工表')
+  assert.match(api.planEmptyNote(l1Task), /L1/)
+  assert.match(api.planEmptyNote(l1Task), /未进行评审分工/)
+
+  const l0Task = { kind: 'task', id: 'r3', status: 'ok', level: 'L0', advice: false, plan: [], childIds: [] }
+  assert.equal(api.boardPlan(l0Task, sameFile, 'current-session', []).length, 0)
+  assert.match(api.planEmptyNote(l0Task), /L0/)
+
+  const failedTask = { kind: 'task', id: 'r4', status: 'failed', level: '', advice: false, plan: [], childIds: [] }
+  assert.equal(api.boardPlan(failedTask, sameFile, 'current-session', []).length, 0)
+  assert.match(api.planEmptyNote(failedTask), /评审未完成/)
+
+  const noTarget = { kind: 'task', id: 'r5', status: 'no-target', level: 'L2', advice: false, plan: [{ role: '架构师', task: '设计模块' }], childIds: [] }
+  assert.equal(api.boardPlan(noTarget, sameFile, 'current-session', []).length, 0, '目标不可用未真正分派，不展示分工表')
+  assert.match(api.planEmptyNote(noTarget), /目标模型不可用/)
+
+  const advice = { kind: 'task', id: 'r6', status: 'ok', level: 'L2', advice: true, plan: [{ role: '架构师', task: '设计模块' }], childIds: [] }
+  assert.equal(api.boardPlan(advice, sameFile, 'current-session', []).length, 0, '仅建议模式未启多 Agent，即使带建议分工也不展示历史文件分工表')
+  assert.match(api.planEmptyNote(advice), /仅提供协作建议/)
+
+  // 同一文件回到真正的 L2 新一轮（路由记录带计划）仍正常展示当前计划，而不是被隐藏。
+  const l2Task = { kind: 'task', id: 'r7', status: 'ok', level: 'L2', advice: false, plan: [{ role: '架构师', task: '设计模块' }], childIds: [] }
+  const rowsL2 = api.boardPlan(l2Task, sameFile, 'current-session', [])
+  assert.equal(rowsL2.length, 2, '同会话 L2 新一轮且文件分工表非空时仍以文件为准')
+  assert.equal(rowsL2[0].assigned, true)
 })
 
 // ───────── 刷新反馈节奏（v1.3.2） ─────────

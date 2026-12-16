@@ -364,8 +364,10 @@ export async function apply(ctx, config = {}) {
       const lines = norm.split('\n')
       const sid = String(info.sessionId || '')
       const oldSid = metaValueOf(lines, '会话 ID')
-      // 同一会话内续接保留各分工已写状态；跨会话/无法判定时按当前分工重建为「进行中」。
-      const sameTask = !sid || oldSid === '-' || !oldSid || oldSid === sid
+      // 只有「同一会话内的续接」（info.resumed）才保留各分工已写状态；同会话开启新一轮 L2、
+      // 跨会话或无法判定时，都按当前分工重建为「进行中」——上一轮的「已完成」不能带入本轮。
+      const sameSid = !sid || oldSid === '-' || !oldSid || oldSid === sid
+      const sameTask = info.resumed === true && sameSid
 
       let changed = false
       const setMeta = (key, value) => { if (setMetaLine(lines, key, value)) changed = true }
@@ -1013,6 +1015,7 @@ export async function apply(ctx, config = {}) {
           plan: previous.plan || [],
           orchestrator: labelOf(target),
           worker: labelOf(roles.worker),
+          resumed: true,
         })
       }
     }

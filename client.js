@@ -714,15 +714,22 @@ window.__ModuleLoader__.load({
     function boardPlan(task, parsed, sessionId, agents) {
       var owner = parsed.meta['会话 ID']
       var sameSession = !owner || owner === '-' || owner === sessionId
+      // 只按「当前这一轮」展示：本轮评审通过且确有分工计划时才渲染评审分工表。
+      // 新一轮是 L0/L1、尚未评审、评审失败或目标不可用（no-target）时，共享进度文件里
+      // 可能还留着上一轮 L2 的分工表与「已完成」状态——那是历史，不能冒充本轮分工，必须返回空表。
+      var taskPlan = task && Array.isArray(task.plan) ? task.plan : []
+      // 仅建议模式（advice）只给建议、不启多 Agent，同样不算本轮评审分工。
+      var roundPlan = task && task.status === 'ok' && !task.advice && taskPlan.length ? taskPlan : []
+      if (!roundPlan.length) return []
       var filePlan = sameSession ? parsed.plan : []
       // 数据源修复：同一会话且共享进度文件里的「一、分工表」非空时，以文件分工表为准
       // （主编排可能已改名/重排角色，路由记录里的 task.plan 与被派发子 Agent 的
-      // 「[分工N] 角色名」对不上，导致 roleIndex 匹配失败）；否则回落路由记录 task.plan。
+      // 「[分工N] 角色名」对不上，导致 roleIndex 匹配失败）；否则回落本轮路由记录的 task.plan。
       // 跨会话（sameSession 假）filePlan 为空，保持 task.plan 不受影响。
-      var plan = task ? (filePlan.length ? filePlan : task.plan) : filePlan
+      var plan = filePlan.length ? filePlan : roundPlan
       var rows = plan.map(function (p, i) {
         var saved = filePlan.find(function (r) { return r.role === p.role && r.task === p.task })
-        return { index: p.index || String(i + 1), role: p.role, task: p.task, status: saved ? saved.status : '', agents: [], assigned: !!task }
+        return { index: p.index || String(i + 1), role: p.role, task: p.task, status: saved ? saved.status : '', agents: [], assigned: true }
       })
       // 无本次路由证据时不把历史子会话的消耗分摊进文件。
       var mapped = new Set()
@@ -739,6 +746,17 @@ window.__ModuleLoader__.load({
         if (!row.agents.length && !row.status && unassigned) row.unassigned = true
       })
       return rows
+    }
+
+    // 评审分工表空态文案：按当前这一轮的真实状态说明为何没有分工表，不回显历史分工。
+    function planEmptyNote(task) {
+      if (!task) return '当前会话还没有进行评审，未进行评审分工。'
+      if (task.status === 'no-target') return '本轮目标模型不可用，未启用多 Agent，未进行评审分工。'
+      if (task.status === 'failed') return '本轮评审未完成，未启用多 Agent，未进行评审分工。'
+      if (task.advice) return '当前会话仅提供协作建议，未启用多 Agent，未进行评审分工。'
+      if (task.level === 'L1') return '当前会话不需要使用多 Agent（L1 工作模型单干），未进行评审分工。'
+      if (task.level === 'L0') return '当前会话无需多 Agent 协作（L0），未进行评审分工。'
+      return '当前会话还没有生成评审分工，未进行评审分工。'
     }
 
     // 占位/未开始类状态不视作有意义的进展；文件里出现真实进展时才直接展示。
@@ -1149,7 +1167,8 @@ window.__ModuleLoader__.load({
       var projected = (typeof props.useProjection === 'function') ? props.useProjection(USAGE_KEY) : null
       var task = projected && projected.kind === 'task' ? projected : null
       var parentSnapshot = sessionsState && sessionsState.projectionsBySession && sessionsState.projectionsBySession[sessionId]
-      var subagents = flattenSubagents(sessionsState, sessionId, task && task.childIds)
+      // 子 Agent 列表只取本轮任务投影登记的 childIds；没有任务投影时不回退到会话历史目录。
+      var subagents = flattenSubagents(sessionsState, sessionId, task && task.childIds ? task.childIds : [])
       var runningCount = 0
       for (var r = 0; r < subagents.length; r++) if (subagents[r].running) runningCount++
 
@@ -1301,7 +1320,8 @@ window.__ModuleLoader__.load({
       if (metaCreated && metaCreated !== '-') metaBits.push('创建：' + metaCreated)
       var metaSummary = parsed.meta['任务摘要']
       var metaCard = null
-      if (sameFile && (metaBits.length || (metaSummary && metaSummary !== '（由主 Agent 补充）'))) {
+      // 进度文件的 meta 只属于当前这一轮的 L2 协作；空表（L0/L1/未评审）时不展示历史 meta。
+      if (plan.length && sameFile && (metaBits.length || (metaSummary && metaSummary !== '（由主 Agent 补充）'))) {
         metaCard = h('div', { style: B.card },
           metaBits.length ? h('div', { style: B.metaRow }, metaBits.map(function (m, i) { return h('span', { key: 'm' + i }, m) })) : null,
           metaSummary ? h('div', { style: B.empty }, '任务摘要：' + metaSummary) : null
@@ -1314,9 +1334,7 @@ window.__ModuleLoader__.load({
         h('span', { style: B.sub }, plan.length ? plan.length + ' 项' : '')
       )]
       if (!plan.length) {
-        planChildren.push(h('div', { key: 'empty', style: B.empty }, task ? t('noPlan') : file.status === 'missing'
-          ? '进度文件生成后，主 Agent 写入的分工表会显示在这里。'
-          : '尚无分工记录：主 Agent 可在进度文件的「一、分工表」中补充角色与子任务。'))
+        planChildren.push(h('div', { key: 'empty', style: B.empty }, planEmptyNote(task)))
       } else {
         plan.forEach(function (row, i) {
           var status = rowStatus(row, t)
@@ -1496,6 +1514,7 @@ window.__ModuleLoader__.load({
       parseTableLine: parseTableLine,
       flattenSubagents: flattenSubagents,
       boardPlan: boardPlan,
+      planEmptyNote: planEmptyNote,
       rowStatus: rowStatus,
       createRefreshMachine: createRefreshMachine,
       formatTokens: formatTokens,
