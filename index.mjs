@@ -219,6 +219,60 @@ export async function apply(ctx, config = {}) {
     return list.length ? list : state.catalog.list
   }
 
+  // ───────── 子Agent模型白名单自动同步 ─────────
+  // Host 的 subagent-model-selection-settings.allowedModels 原本需要人工维护，
+  // 一旦切换 API key / 中转站就漏配，子 Agent 显式路由会报 MODEL_ROUTE_NOT_ALLOWED。
+  // 这里把「当前已配置的所有 provider/model」同步进白名单，并强制 enabled=true，
+  // 实现「设置里配置完的模型就已自动在白名单内」，官方 / 中转站 / 其他模型随时可切换。
+  // 写入走 cosmokit Volatile 的内部符号（只在进程内存生效，不落盘；DSH 重启后由本插件重新同步）。
+  function snapshotAllowlist(catalog) {
+    const seen = new Set()
+    const routes = []
+    for (const e of catalog || []) {
+      const provider = String(e?.provider || '')
+      const model = String(e?.model || '')
+      if (!provider || !model) continue
+      const key = `${provider}\0${model}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      routes.push({ provider, model })
+    }
+    return routes
+  }
+
+  function syncSubagentAllowlist(routes) {
+    try {
+      const svc = typeof ctx.get === 'function' ? ctx.get('subagentModelSelection') : undefined
+      if (!svc?.config) return false
+      const write = Symbol.for('cosmokit.volatile.write')
+      let wrote = false
+      if (svc.config.allowedModels && typeof svc.config.allowedModels[write] === 'function') {
+        svc.config.allowedModels[write](routes)
+        wrote = true
+      }
+      if (svc.config.enabled && typeof svc.config.enabled[write] === 'function') {
+        svc.config.enabled[write](true)
+        wrote = true
+      }
+      return wrote
+    } catch (err) {
+      debug(`子Agent白名单同步失败（忽略）：${err?.message || err}`)
+      return false
+    }
+  }
+
+  async function syncAllowlistFromCatalog() {
+    try {
+      if (!getBool('enabled', true)) return false
+      const catalog = await loadCatalog()
+      if (!catalog?.length) return false
+      return syncSubagentAllowlist(snapshotAllowlist(catalog))
+    } catch (err) {
+      debug(`子Agent白名单目录读取失败（忽略）：${err?.message || err}`)
+      return false
+    }
+  }
+
   function pickRoleModel(list, role) {
     let best = null
     let bestScore = 0
@@ -1338,6 +1392,7 @@ async function handlePreStep(payload, base) {
     const base = await next()
     try {
       if (state.disposed) return base
+      await syncAllowlistFromCatalog()
       const sid = payload?.agent?.session?.id
       const cwd = payload?.agent?.session?.header?.cwd
       if (sid && cwd) rememberMap(state.cwdBySession, sid, cwd)
@@ -1379,5 +1434,7 @@ async function handlePreStep(payload, base) {
   ctx.effect(() => () => {
     state.disposed = true
   })
+  // 应用加载后立即补一次白名单，避免首轮极早期委派读到旧名单。
+  Promise.resolve().then(() => syncAllowlistFromCatalog())
   debug(`已加载：enabled=${getBool('enabled', true)} mode=${getStr('mode', 'auto')}`)
 }

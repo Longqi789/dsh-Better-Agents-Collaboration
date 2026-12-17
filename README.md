@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![DeepSeek Harness](https://img.shields.io/badge/DeepSeek%20Harness-0.3.0--rc.2-1f6feb)
-![Version](https://img.shields.io/badge/version-v1.0.0-success)
+![Version](https://img.shields.io/badge/version-v1.0.1-success)
 [![GitHub](https://img.shields.io/badge/GitHub-Longqi789%2Fdsh--Better--Agents--Collaboration-181717?logo=github)](https://github.com/Longqi789/dsh-Better-Agents-Collaboration)
 
 > 让 DeepSeek Harness Desktop 的多 Agent 协作从「不主动、不明显」变成「每个任务先评审并及时调用」。
@@ -138,6 +138,8 @@ DSH 0.3.x 起，`subagent` 工具是否接受显式 `provider` / `model` 入参�
 
 注意：`allowedModels` 里的 provider id 必须与运行中注册的渠道一致，过期 id（如旧的 `ds4`）会造成「(no LLM providers)」与派发报错；L2 编排指令传给 `subagent` 的 `provider` / `model`（来自 `workerProvider` / `workerModel`）必须落在该允许列表内。`enabled: false` 时显式选择仅允许父 Agent 当前路由，其余路由同样报错。
 
+> **本插件会自动维护该白名单（1.0.1 起）**：插件加载后、以及每次模型预步前，会读取「设置里已配置的所有 provider / 模型」并自动写入 Host 的「子智能体模型选择」白名单（`allowedModels`），同时强制开启 `enabled` 开关。因此切换 API key / 中转站后**无需**再回到「设置 → 子智能体」手工勾选——配置完成的模型就已自动在白名单内，官方 / 中转站 / 其他渠道随时可切换，子 Agent 显式路由不再报 `child LLM route "…" is not allowed`。上方的 yaml 仅作为「首启种子」，仍需保证 `allowedModels` 非空；运行期以插件自动同步为准（只在进程内存生效、不落盘，DSH 重启后插件会自动重新同步）。
+
 ## 快速上手
 
 1. 启用插件并保持默认配置，发送一个普通任务（例如「你好」会被跳过；试试「帮我调研三个开源方案并对比，最后写一份报告」）。
@@ -266,6 +268,6 @@ DSH 0.3.x 起，`subagent` 工具是否接受显式 `provider` / `model` 入参�
 
 ## 版本记录
 
-详见 [CHANGELOG.md](CHANGELOG.md)。当前版本：`v1.0.0`（2026-12-16；项目尚未正式发布，开发期 1.1.x–1.3.x 迭代编号已全部并入 1.0.0 基线）。
+详见 [CHANGELOG.md](CHANGELOG.md)。当前版本：`v1.0.1`（2026-12-18；项目尚未正式发布，开发期 1.1.x–1.3.x 迭代编号已全部并入 1.0.0 基线）。
 
 **版本规则**（2026-12-16 起）：小更新（修复、小改进）修订位 +1 —— 1.0.1、1.0.2……；大更新（架构改动或其他重大更新）次版本位 +1 —— 1.1.0，其后的小更新依次 1.1.1、1.1.2……。**显示规则**：版本号一律完整写成三段「主版本.次版本.修订号」，保留两个小数点，不省略第二个点，不写成 1.00、1.01、1.1、1.11 之类的压缩形式。

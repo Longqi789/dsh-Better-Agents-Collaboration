@@ -8,6 +8,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const host = await import(pathToFileURL(path.join(ROOT, 'index.mjs')).href + '?suite=' + Date.now())
 const PREFIX = 'BA_COLLAB_ROUTE_V1 '
+const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
+
+// 复刻 cosmokit Volatile：只有 get() 公开读，写入走内部符号（与 Host 实现一致）。
+function volatileRef(value) {
+  let current = value
+  return {
+    get: () => current,
+    [VOLATILE_WRITE]: (v) => { current = v },
+  }
+}
 
 function deferred() {
   let resolve
@@ -99,6 +109,9 @@ function makeHarness(options = {}) {
       get(id) { return agents.get(id) },
     },
     get(name) {
+      if (name === 'subagentModelSelection' && options.subagentModelSelection) {
+        return options.subagentModelSelection.svc
+      }
       if (name === 'sessions') return { get(id) { return agents.get(id)?.session } }
       return undefined
     },
@@ -1263,4 +1276,70 @@ test('投影每次事件实时读取：start 时 catalog 尚无条目则跳过�
   text = fs.readFileSync(file, 'utf8')
   assert.equal(rowStatusOf(text, '架构师'), '已完成', 'catalog 条目出现后 end 应实时读取并更新')
   assert.match(text, /### \[subagent\/end\] 子Agent sub-late/)
+})
+
+test('配置完成的模型自动同步进子Agent白名单并强制 enabled（官方/中转站可随时切换）', async (t) => {
+  const h = makeHarness({
+    providers: [
+      { id: 'openkogo-1', name: '中转站' },
+      { id: 'deepseek-official', name: '官方' },
+    ],
+    models: {
+      'openkogo-1': [
+        { id: 'deepseek-v4-pro-0813', name: 'DeepSeek-V4-Pro' },
+        { id: 'deepseek-v4-pro-0813', name: 'DeepSeek-V4-Pro 重复条目' },
+        { id: 'deepseek-v4.1-flash-1214', name: 'DeepSeek-V4.1-Flash' },
+      ],
+      'deepseek-official': [{ id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' }],
+    },
+    subagentModelSelection: {
+      svc: {
+        config: {
+          enabled: volatileRef(false),
+          allowedModels: volatileRef([{ provider: 'stale', model: 'old' }]),
+        },
+      },
+    },
+  })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent()
+  const base = { kind: 'enter', messages: [] }
+  const p = h.payload(agent, '解释一下事件循环，不要修改任何文件')
+  base.messages = p.messages
+  assert.equal(await h.run(p, base), base, '白名单同步不得影响原评审流程')
+
+  const svc = h.ctx.get('subagentModelSelection')
+  assert.equal(svc.config.enabled.get(), true, '必须强制启用子Agent模型选择')
+  assert.deepEqual(svc.config.allowedModels.get(), [
+    { provider: 'openkogo-1', model: 'deepseek-v4-pro-0813' },
+    { provider: 'openkogo-1', model: 'deepseek-v4.1-flash-1214' },
+    { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+  ], '白名单应等于当前已配置的去重后的 provider/model 全集')
+})
+
+test('目录为空时保留既有白名单；白名单服务未挂载时安全跳过', async (t) => {
+  // 场景 1：listProviders 返回空（暂无已配置模型）→ 不得清空既有白名单。
+  const svc = {
+    config: {
+      enabled: volatileRef(true),
+      allowedModels: volatileRef([{ provider: 'deepseek-official', model: 'deepseek-v4-pro' }]),
+    },
+  }
+  const h = makeHarness({ providers: [], subagentModelSelection: { svc } })
+  t.after(() => h.dispose())
+  const agent = h.makeAgent()
+  const p = h.payload(agent, '解释一下事件循环，不要修改任何文件')
+  const base = { kind: 'enter', messages: p.messages }
+  assert.equal(await h.run(p, base), base)
+  assert.deepEqual(svc.config.allowedModels.get(), [{ provider: 'deepseek-official', model: 'deepseek-v4-pro' }],
+    '目录为空时不得覆盖既有白名单')
+
+  // 场景 2：subagentModelSelection 服务未挂载（ctx.get 返回 undefined）→ 不抛异常，评审照常。
+  const h2 = makeHarness({ providers: [], scripts: [l0] })
+  t.after(() => h2.dispose())
+  const a2 = h2.makeAgent()
+  const p2 = h2.payload(a2, '解释一下事件循环，不要修改任何文件')
+  const base2 = { kind: 'enter', messages: p2.messages }
+  assert.equal(await h2.run(p2, base2), base2)
+  assert.equal(h2.calls.length, 1, '白名单服务缺失不得影响评审流程')
 })
