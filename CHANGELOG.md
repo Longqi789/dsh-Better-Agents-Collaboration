@@ -4,11 +4,86 @@
 
 ## 版本规则（2026-12-16 起生效）
 
-- 项目尚未正式发布，当前版本为 **1.0.1**。
+- 当前版本为 **1.0.2**（2026-12-21 GitHub 发布口径；此前未发布的草稿标号已统一回拨为本版本）。
 - **小更新**（修复缺陷、小改进）：修订位 +1 → 1.0.1、1.0.2……依次递增。
 - **大更新**（架构改动或其他重大更新）：次版本位 +1 → 1.1.0，其后小更新依次 1.1.1、1.1.2……
 - **显示规则**：版本号一律完整显示「主版本.次版本.修订号」三段（如 1.0.0、1.0.1、1.1.0、1.1.1），保留两个小数点，**不得省略第二个点**；不再使用 1.00、1.01、1.1、1.11 之类的压缩写法。
 - 此前使用的 1.1.x–1.3.x 均为开发期内部迭代编号（未正式发布），自本版本起全部并入 1.0.0 基线；下方「开发期迭代记录」仅作历史留档。
+
+## [1.0.2] - 2026-12-21
+
+> 版本说明：本版为面向 GitHub 发布的 1.0.2。发布前按用户口径将草稿版本统一回拨为 1.0.2，并把原先重复的 1.0.2 草稿与未发布修复记录合并到本条目，历史改动保留在下方。本次回拨只同步版本、文档与发布前验证，不包含提交、打 tag、推送或重载；这些发布操作由后续分工执行。
+
+### 新增（2026-12-21 定稿）
+
+- **独立实验记录（`experimentRecord`，默认关闭）**：配置 schema 新增布尔热更新字段 `experimentRecord`（默认 `false`），设置页新增「实验记录（独立文件）」开关，保存后生效。开启后主会话任务在固定共享文件 `<本工作区 cwd>/.agent-team/EXPERIMENT-LOG.md` 记录实验，不按会话拆分、无路径输入、不写入共享进度文件；不设开关以外的配置。首次开启状态下的主会话任务幂等初始化表头（递归建目录、`wx` 排他新建；已有文件不动），热开启时规则立即刷新但文件要到下一次主会话任务才初始化；关闭时不创建、不注入规则、不占上下文，已有文件不删除，旧进度中的实验段落不迁移。主会话模型（lead）负责写/整理，子 Agent 只回报数字与证据；固定七列表格（时间、编号、目的/假设、条件/改动、结果关键数值、结论、证据），成功/失败/作废均如实记录，`E01` 起递增不复用，无实际实验不写行，优先精确 `edit` 追加/订正。L2 实际注入规则与上下文仅在开启且非子 Agent 时附加实验记录，路径仍按调用会话 cwd 精确校验；初始化异常只调试记录、不阻塞会话。
+- **子 Agent 实验记录直写保护**：当插件启用且会话 `origin=subagent` 时，独立检查声明式 `write` / `edit` / `apply_patch` 的显式目标（含绝对/相对路径、`..`、Windows 大小写变体及补丁 Add/Update/Delete/Move 头）；命中本子会话 cwd 对应的固定实验记录路径即拒绝整个调用。保护**与 `experimentRecord` 开关无关**（关闭也拒绝），不影响修改代码、其它文件、共享 `PROGRESS.md` 或主会话；不拦截 `pwsh` / `run_code` 任意写、不硬拦子 Agent `read`（仅提示词约束），不声称防符号链接/硬链接/畸形别名。
+
+### 改进（2026-12-21 定稿）
+
+- **PROGRESS 进度区滑动保留（提示词与模板约定）**：L2 实际注入指令与新建进度模板约定，进度区任一时刻只保留所有仍在运行的子 Agent 的 `[subagent/start]` 加最近一条终态（`[subagent/end]` 或 lead 最新一条【最新进展】快照）；只有 lead 清理，先写新记录、读回确认，再以当前正文唯一连续字面片段精确 `edit` 清旧；只清进度区 `###` 条目，不动头部、说明、元信息、分工表、产物索引与插件标记，运行中的 start 永不删除。子 Agent 只回报、最终回复 ≤220 字符，插件对自动 `[subagent/end]` 摘要仍截 220；lead 快照摘要 ≤300 字符、带时区和证据路径；需留档时由 lead 委派子 Agent 写同会话 `archive/` 并核对，lead 自身不读写 `archive/`（L2 闸门拒绝）。原 `compactProgressFile` / 阈值自动归档算法及 `progressMaxChars` / `progressMaxEntries` 默认值不变；不自动清理已有进度文件，属模型遵循约定而非自动截断。
+- **设置页五个开关统一为 `button[role="switch"]`**：原四个 checkbox 与新增实验记录开关共五个行为开关（启用、显示完整评审结论、自动写共享进度文件、实验记录、断点续接恢复），统一受控按钮、`aria-checked`、点击/Enter/Space 切换、忽略 `e.repeat`、禁用态与焦点样式、内层仅「开/关」文字色块，无勾选图形；编辑仍只进草稿，保存才提交。
+- **修正设置页修改处数计数与保存文案**：设置表单 15 个逻辑控件对应 18 个保存字段，三行角色模型各计 1 处，其余 12 控件各 1 处；`experimentRecord` 只在变化时提交，`toDraft` 缺省为 false。按钮按状态显示「保存设置」「保存设置（N 处修改）」「保存设置（仅自动规范化）」「保存中…」；仅失效 `workerReasoningEffort` 被自动规范化时不再显示「保存设置（0 处修改）」或错误计数，且不计入 N；与真实修改并存也不计入 N。成功文案按处数输出「已保存 N 处修改：标签。」或仅规范化的「已保存。」加重置说明；部分失败按真实字段区分 `savedFields` 与未保存字段、后续未提交字段并显示原因，沿用「字段」口径。L2 硬闸门白名单扩展为当前会话进度文件或开启时的固定实验记录精确路径（`path.resolve` 归一化、Windows 大小写不敏感）；`archive/` 所有路径与其它越界路径仍拒绝，PTC 内层 `tools.*` 同样过闸。文档同步：README 功能/配置/开关计数/进度与实验记录章节/测试命令与版本，`docs/DETAIL.md` 第 17 节，`package.json` 1.0.2。
+
+### 发布前清理（历史说明）
+
+- 早期草稿曾包含同步 A/B 实验专用的测试旁路 `testOverrideOff`（以 `.agent-team/collab-test-off.json` 存在为触发条件）。该后门只存在于未发布的草稿工作树，**已在 1.0.2 发布前连同三处调用、相关注释、专属测试与夹具全部移除；当前版本不存在此开关，也不提供任何测试旁路**。停用/`mode: off`、取消、新人类输入与热更新等正常失效机制保留。
+
+### 验证
+
+- **最终发布前回归（2026-12-21，清理后实测，Node v24.21.0）**：`node --check index.mjs`、`node --check client.js` 均通过；`git diff --check` 通过；`node --test test/host.test.mjs test/client.test.mjs test/resume.test.mjs test/usage.test.mjs` 实测 **115/115** 通过（Client 26 项，其余为 Host、resume、usage；fail 0、cancelled 0、skipped 0、todo 0）。相对清理前草稿的旧总数（其中包含已移除的后门专属用例），本次净减 3 个独立测试与 1 个子用例，共 4 项；旧总数不再作为本版结论。初版独立复核定位的 4 个问题（L2 非严格白名单、子 Agent 实验记录未硬拒、热开启规则措辞、仅自动规范化文案）均已关闭。
+- **历史草稿验证快照（仅留档，已被上项取代）**：以下未发布修复与 2026-12-18 草稿中的 103/103、102/102 等数字是当时阶段的记录，不代表最终版本；最终范围、总数与结果以本项上一条为准。
+
+### 已知边界
+
+- 本版仅完成离线测试与独立复核；真实 DSH Desktop / Chromium 中五个开关的视觉、键盘与焦点、真实保存/部分失败提示/热重载未验收；真实模型是否遵循滑动清理、留档委派、实验记录写法未做端到端；非 Windows 未实跑，多进程并发追加未验证。子 Agent 直写保护只拦 `write` / `edit` / `apply_patch` 的显式目标，不拦 `pwsh` / `run_code`（PTC 完整 Node 可绕过工具层），不硬拦 `read`，不防符号链接/硬链接/畸形别名。L2 硬闸门仍不宣称安全隔离。
+
+### 发布前草案：陈旧锚点修复（2026-12-18，并入 1.0.2）
+
+> 历史草稿说明：该修复原记录在未发布草稿中，现随版本回拨并入 1.0.2；以下测试数字仅代表当时的草稿阶段。
+
+#### 修复
+
+- **子 Agent 结束后旧快照编辑报 `old_string was not found`（陈旧锚点冲突）**：子 Agent 完成时 `onSubEnd` 会自动把分工表对应角色状态改为已完成并追加 `[subagent/end]`，父编排仍拿完成前的旧行做 `old_string`，DSH `edit` 按字面 0 次匹配原子拒绝并报 `FS_EDIT_NOT_FOUND` / `ToolCallError`，文件未写；这是旧锚点失效，不是 L2 闸门误拒或权限问题。现把恢复契约放进真实注入的 L2 `buildInstruction` 第 6、7 条：收到完成通知后先重新读取最新 `PROGRESS.md` 再决定是否编辑；状态已自动正确则跳过重复 edit、直接继续派工/验收；确需编辑时 `old_string` 取刚读到的当前正文中唯一、连续、逐字一致的片段且新旧不同；遇 not-found 先重读更新锚点，只对仍需要的独立步骤重试，已自动完成的状态跳过；不要把状态更新和派发/写文件等有副作用操作绑在同一个无异常处理的 PTC 脚本里，避免一次陈旧编辑失败终止整段 `run_code`、阻断整个派发，应独立调用或在确认可恢复下局部防护，不盲目整段重跑，不吞掉权限等其它错误。同步在新建进度模板顶部与 `subagent/end` 追加记录中给出轻提示，并在 README 的功能说明、常见问题排查、快速上手、配置与进度安全章节补充处理方法。
+- **修复边界**：不修改 DSH 内核/其 `edit` 字面匹配语义，不做相似即替换、模糊匹配、全量 `replace_all` 或整文件覆盖；`tools/pre-execute` 不改写 `edit` 参数也不代替重试；不删除 `onSubEnd` 自动更新状态的既有行为，不改 L2 现有硬闸门白名单。不得用模糊替换或 `write` 重写整份 `PROGRESS.md` 绕过，也不得吞掉权限等其它错误。
+
+#### 测试（历史草稿，非最终结果）
+
+- `test/host.test.mjs`：扩展「L2 老板契约措辞完整」的注入短语断言，锁定完成通知后先重读、自动更新则跳过重复 edit、字面唯一/连续/逐字一致且新旧不同、not-found 未写入/新锚点只重试仍需要的独立步骤、PTC 不把状态更新与有副作用操作绑在同一无异常处理脚本、不盲目整段重跑、不吞其它错误等要点。
+- 新增 1 项 Host 陈旧锚点回归（`陈旧锚点回归：子Agent结束后插件自动更新分工表，旧行字面不可用且不写入；重读后已自动完成则跳过重复编辑，新锚点仍可完成独立编辑`）：通过真实插件 `onSubStart`/`onSubEnd` handler 修改当前会话进度文件，确定性验证旧行字面不可用；用测试本地的最小字面编辑模型复现 0 次匹配抛 `ToolCallError` / `FS_EDIT_NOT_FOUND` 且磁盘未变（并确认 L2 pre-tool 对同调用放行，排除闸门误拒）；重读后已自动完成则跳过重复编辑，仍需要的独立步骤用当前正文新锚点可完成，原有状态不回退。该模型与 harness 不是真实 DSH edit handler、真实 Electron 或真实会话端到端测试。
+- 验证（2026-12-18，Node v24.21.0）：`node --check index.mjs`、`node --check test/host.test.mjs` 通过；`node --test test/host.test.mjs test/client.test.mjs test/resume.test.mjs test/usage.test.mjs` 实测 **103/103** 通过（Host 70、Client 19、resume 7、usage 7；0 fail、0 cancelled、0 skipped、0 todo）；`git diff --check` 通过。未升版本、未提交、未发布、未热重载。
+
+### 1.0.2 基础改动（2026-12-18 草稿，并入本版）
+
+> 历史草稿说明：该批改动原为 2026-12-18 的本地 1.0.2 草稿，从未上传或发布到远端；现与 2026-12-21 三项修改合并为唯一 1.0.2 条目。以下保留原始改动说明，其中涉及测试旁路的失效枚举已按发布前清理修正。
+
+#### 新增
+
+- **L2 编排硬闸门（`tools/pre-execute`）**：对当前会话在 `state.reviews` 中 `status=ok`、`level=L2`、`mode=auto` 的编排会话，只放行协作工具（`subagent`、`send_message`、`list_agents`、`ask_user_question`、`wait_agent`、`timeline_*`）以及对本会话当前 `PROGRESS.md` 的 `read` / `edit` / `write`；PTC 呈现下仅额外放行满足活跃 L2 条件的最外层 `run_code`（`exec.parent === undefined`）作为传输载体，内层 `tools.*` 仍逐次过闸。除该载体外，其他执行、读写、命令、联网与 MCP 工具均被 deny 并给出明确原因；PTC runtime 的完整 Node API 可直接绕过工具层，插件不宣称安全隔离。路径经 `path.resolve` 归一化精确比较，防其它会话路径与路径遍历绕过。闸门异常时 fail-open；L0/L1、advice、子 Agent 会话、停用插件与无记录会话完全不受影响。活跃路由按会话持久化到 `.agent-team/sessions/<sessionId>/active-route.json`，保存完整 `record` 与 `modelText`；插件热重载/重启后无需新消息或新 pre-step 即恢复闸门与完整指令。新确定路由结果、停用/`mode: off`、中止取消都会写失效 tombstone（同一 session 的旧 `.agent-team/route-state.json` 同步失效），重新启用或重载不复活旧 L2。
+- **L2 老板契约指令**：重写 L2 编排指令为「你是老板」九条约束：只理解需求、确定/调整分工并先更新本会话进度、每个分工必须实际用 `subagent` 派发、用协作工具跟进、验收整合、维护进度；明确两条合规路径：非 PTC 原生直调只用协作/时间线与当前进度，PTC 下 `run_code` 仅是承载桥、只可在程序内调用 `tools.*` 白名单与当前进度，严禁使用 `import("node:fs")`、`child_process`、`process`、`fetch`、`eval` 等直接 API 自行干活；保留必须实际派发、禁止主 Agent 代做、禁止用 `subagent_fork`。
+- **子 Agent 思考等级配置 `workerReasoningEffort`**：默认 `''`（不传 `reasoning_effort`，跟随模型默认）。设置页「模型分工」卡三行模型下方新增「子 Agent 思考等级」一行，含「跟随所选模型默认（不传）」；只有 `resolveModelInfo` 成功且 `reasoning.efforts` 非空（supported）时列出真实 id/name；成功解析但无 reasoning 能力/可选等级为空为明确不支持（unsupported），解析器缺失/异常/空元数据/模型不在目录/目录加载或查询失败为未知（unknown），后两者禁用下拉并显示原因，旧非空值规范化为省略值，不提供任何自造等级。自动识别 worker 时先按与 Host 相同评分逻辑解析实际 worker，再取它的真实能力，解析不到仍按 unknown。仅作用于 L2 派发的 worker，不改 L0/L1 主会话或评审/编排模型的思考等级。Host 运行期同源：仅 supported 的真实等级可生效，不支持、未知或非法配置一律省略并在指令中要求省略 `reasoning_effort`（硬闸门对任何显式值含空串都拒绝）。
+- **L2 指令与硬闸门联动思考等级**：配置非空时，L2 每个 `subagent` 调用必须同时传 `provider`、`model`、`reasoning_effort=<用户选择>`；漏传或传错会被 deny 并提示应传值，配置为空（含 unsupported/unknown 或旧值失效）却自传等级也会被拒；为空时指令明确要求真正省略该参数，显式空串同样拒绝。参数名按当前 DSH `subagent` 工具的实际 schema（snake_case）。
+- **会话进度隔离与归档**：默认 `progressFile` 改为 `.agent-team/sessions/{sessionId}/PROGRESS.md`，主会话用 `session.id`，子 Agent 生命周期事件用 `parentSessionId` 定位父会话文件；不同会话的文件互不可见。新增 `progressMaxChars`（默认 60000）与 `progressMaxEntries`（默认 24），超阈值时把最旧记录只移不删地归档到同会话 `archive/PROGRESS-<时间戳>.md`，主文件保留最近条目与归档指针，头部、分工表、产物索引保留；归档写入失败不改主文件。
+
+#### 修复
+
+- **热重载/重启后 L2 硬闸门失效（P0/P1）**：活跃路由原先只在插件实例内存 `state.reviews` 中，重载重建后无记录即放行；现已按会话落盘并在每次闸门/上下文判定前惰性恢复完整记录和老板指令。失效规则涵盖新 L0/L1/advice/failed/no-target 结果、停用/off、中止取消及新人类输入；纯闲聊跳过仅撤当前闸门/卡片并保留可续接指针。旧可续接状态以 sessionId 精确匹配并写 tombstone，不跨会话、不删除文件、不借历史兜底复活旧 L2。
+- **非推理或目录未知模型被错误提供思考等级（P1）**：删除 `DEFAULT_WORKER_REASONING_EFFORTS` 与客户端 `WORKER_REASONING_FALLBACK` 的 `medium` / `high` / `max` 兜底。`unsupported`/`unknown` 不再可选，旧非空值保存时规范化为省略值；Host 注入、有效等级和闸门判定同源，不能为不支持的 worker 生成默认等级或接受自造等级。
+- **同工作区多会话共享进度导致串档与无限膨胀**：主会话与子 Agent 事件统一写入按会话 ID 生成的文件；`route-state.json` 随当前进度文件放到同会话目录，旧 `.agent-team/route-state.json` 仅在 sessionId 匹配时只读兜底。旧 `.agent-team/PROGRESS.md` 原样保留为 legacy，不删除、不迁移、不被新会话读取；显式填写不含 `{sessionId}` 的固定 `progressFile` 仍保留共享路径兼容。L2 指令要求只读写当前会话进度，不读其它会话或 `archive/` 旧档。
+- **活跃路由生命周期竞态（P0/P1）**：释放插件实例后旧异步评审、失败分支、续接与重投不再能写内存/落盘状态或调度后续；同一实例的评审尝试按会话使用代次令牌，新输入开始后旧成功/异常不得覆盖新结果或写 tombstone。`forgetRoute`、`invalidateRecoverableRouteState`、`scheduleRedrive`、进度更新等副作用入口均加释放/令牌守卫。当前最新的 fresh 人类输入即使入口 `signal` 已 aborted，也会先记入已见集合，再在处理级早退前清理旧 L2 及可续接指针，且不启动评审；同一已中止消息的迟到重放是幂等 no-op，不得再次清掉后来新任务发布的 L2，已评审消息重复和前一轮重投仍不误清。同实例按 fresh 输入到达序号拦截晚到的旧 pre-step，旧调用不能用已中止信号清掉新输入刚发布的路由。fresh 消息 ID 在序号比较前先记为已见（含因序号落后被丢弃的 stale 输入，该分支只记已见、不写路由/续接状态、不评审）；同一插件实例内同一 ID 的迟到重放或解除 `signal` 后重试均幂等 no-op，不重新评审。
+- **L2 `subagent` 闸门等待目录期间的陈旧路由判定（低危）**：`await loadCatalog()` 返回后重新核对当前活跃记录及其 `record.id` / `status=ok` / `level=L2` / `mode=auto`。若等待期间人类输入已发布 L0/L1/advice/failed、路由被撤销或换成另一条 L2，旧调用直接 fail-open 返回，不再沿用 await 前 L2 的思考等级要求；仍在当前同一 L2 时，漏传/错传 `reasoning_effort` 的硬拦及正确值/省略规则保持不变。
+- **PTC 工具呈现下 L2 硬闸门死锁与指令矛盾**：PTC 只暴露根 `run_code`，旧闸门将其拒绝导致程序及内层工具均无法启动；现仅对活跃 L2/auto/enabled 非 worker 且 `exec.name === "run_code" && exec.parent === undefined` 的最外层放行，内层 `tools.*` 仍逐次校验，未放宽任何内层执行工具、当前进度路径或 `reasoning_effort` 规则。重写 L2 第 8 条为原生直调/PTC 承载两条合规路径，明确禁止用 `import("node:fs")`、`child_process`、`process`、`fetch`、`eval` 等绕过。同步澄清：插件硬闸门仅作用于 DSH 工具调用层，PTC 是完整 Node，直接原生 API 可绕过，不宣称安全隔离。
+
+#### 历史草稿验证（非最终结果）
+
+- 离线回归：发布前全量复跑 `node --test test/host.test.mjs test/client.test.mjs test/resume.test.mjs test/usage.test.mjs`，102/102 项通过（0 fail、0 cancelled、0 skipped、0 todo；Host 69、Client 19、resume/usage 14）。
+- 第二轮返工新增 13 项测试：Host 12 项（活跃路由持久化与无 pre-step 重载恢复；supported 动态等级及漏传/错传硬拦；明确无 reasoning/空 efforts/解析器缺失/异常/空结果/模型缺失三态不生成默认且闸门要求省略；新 L0/L1/advice/failed/no-target 覆盖后重载不复活旧 L2；停用/off 无新消息也同步清活跃与旧可续接指针；signal 中止取消落盘失效，含子测试）、Client 1 项（真实目录三态、自动 worker 实际能力、禁用原因、旧值规范化/校验/补丁与 UI）。连同首轮，相对改动前基线累计新增 27 项（Host 22、Client 5），并保留首轮硬闸门白名单/路径绕过/fail-open、老板契约、进度隔离与归档等断言。
+- 第三轮复验返工新增 8 项 Host 测试：旧实例评审挂起 → dispose → 新实例发布新 L0/新 L2 后放行旧成功/异常，确认新结果在内存与磁盘均不被覆盖且 reload 后直接 read 符合新等级；同一实例旧评审晚到的成功/异常均不能覆盖新人类输入发布的结果（含 2 个子测试）；旧实例晚到的已中止 pre-step 不得给新实例的新 L2 写 tombstone；已 aborted 且带 fresh 人类输入的 pre-step 立即清旧 L2，重复消息不误清，reload 后「继续」不复活；同实例旧 pre-step 晚到且已中止不得清除较新人类输入发布的 L2。
+- 第四轮最小返工新增 2 项 Host 测试：已中止 fresh 消息清旧路由后发布的新 L2，被完全相同消息 ID 的已中止 payload 重放时仍保留内存/磁盘记录与完整老板契约，重放不增加评审调用、重载后直接 read 仍 deny；L2 `subagent` 闸门挂起于 `loadCatalog()` 时发布新 L0，放行旧调用应 fail-open 而非被旧 L2 误 deny，并验证当前同一 L2 下漏传/错传仍拒绝、正确值放行、配置为空时省略放行而显式值拒绝。
+- 第五轮最小返工新增 1 项 Host 并发重放回归：较早的 aborted fresh pre-step 停在 next() → 较新有效输入评审并发布新 L2 → 放行旧调用（仍保留新 L2）→ 原样重放同 ID（内存/盘仍新 L2、调用数不增、无重投/切模型）→ 解除 signal 后同 ID 重试仍 no-op；重载后直接 read 仍 deny 且恢复完整老板契约/思考等级/进度路径。另扩展现有重放幂等测试，锁定已中止已见消息解除 signal 后重试不重新评审。
+- 第六轮针对 PTC 工具呈现修复：先新增/执行用例确认旧实现 68 pass / 1 fail（有效 L2 下根 `run_code` 被误拒），实现载体放行后四文件 102 项全部通过（Host 69、Client 19、resume/usage 14）。新增 Host 测试覆盖真实 PTC 形状的外层 `run_code`（无 `parent`）放行、带 `parent` 的内层 `run_code` 与 `pwsh`/`grep`/越界进度/错误思考等级仍拒绝、内层协作/时间线/当前进度放行；并扩展 L0/L1/advice/worker/停用/热重载后的根 `run_code` 放行及两条路径指令措辞断言。
+- 真实 auto L2 验证（2026-12-18，DSH Desktop 0.3.0-rc.4，最终独立验收 PASS）：用户切回自动分流后，活跃路由为 `mode=auto`、`level=L2`、`status=ok`（路由记录 id=`2fbaa419-5916-432d-bca6-7adf9b7d343f`）。该回合中，主会话经 PTC `run_code` 的内层 `tools.read` 成功读取当前会话 `PROGRESS.md`，`tools.edit` 成功更新分工表，`tools.list_agents` 返回 `final-verifier [running]`，`tools.subagent` 实际派出 `final-verifier` 成功；所派验收员也复读了当前会话进度并成功追加验收记录，插件自动写入对应的 `subagent/start`。这是真实 auto L2 回合中的工具调用证据，不只是离线 harness，旧外层 `run_code` 被拒的死锁未复现。
+- 边界：本版仍只是 DSH `tools/pre-execute` 工具调用层硬闸（含 PTC 内层 `tools.*` 的逐次校验），**不是 Node 安全隔离**。PTC runtime 是完整 Node 环境，程序可直接使用 `import("node:fs")`、`child_process`、`process`、`fetch`、`eval` 等原生 API 绕过工具层，指令仅以契约为禁止；本版不宣称能阻止此类绕过。绝对隔离仍须依赖宿主提供受限运行时，或改用非 PTC 的原生工具直调模式。
 
 ## [1.0.1] - 2026-12-18
 

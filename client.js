@@ -21,7 +21,8 @@ window.__ModuleLoader__.load({
     // 右侧边栏页签身份（id 全局唯一，也是 sidebar.right.pane.tab 槽位的业务 key）
     var TAB_ID = 'dsh-Better-Agents-Collaboration'
     var TAB_KIND = 'betteragentscollaboration'
-    var PROGRESS_FALLBACK = '.agent-team/PROGRESS.md'
+    // 与 Host 的默认 progressFile 模板一致；写入配置后按当前会话展开，不会读取同工作区其它会话的进度。
+    var PROGRESS_FALLBACK = '.agent-team/sessions/{sessionId}/PROGRESS.md'
     var PROGRESS_MAX_LINES = 400
     var PANEL_POLL_MS = 4000
     // 手动刷新反馈节奏：「刷新中…」至少停留 0.9 秒，之后显示「刷新完毕」1.5 秒再恢复，避免一闪而过。
@@ -121,6 +122,24 @@ window.__ModuleLoader__.load({
       return Number.isFinite(n) ? n : fallback
     }
 
+    // 与 Host 的 progressPathForSession 相同：只把占位符展开为一个安全的目录段。
+    // 固定路径（不含 {sessionId}）保持兼容，仍是用户显式配置的共享文件。
+    function expandProgressFile(template, sessionId) {
+      var value = String(template == null || String(template).trim() === '' ? PROGRESS_FALLBACK : template).trim()
+      if (value.indexOf('{sessionId}') < 0) return value
+      var raw = String(sessionId == null ? '' : sessionId).trim()
+      if (!raw) return value
+      var encoded = encodeURIComponent(raw)
+      if (raw === '.' || raw === '..') encoded = encoded.replace(/\./g, '%2E')
+      if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(raw)) {
+        var hex = raw.charCodeAt(0).toString(16).toUpperCase()
+        if (hex.length < 2) hex = '0' + hex
+        encoded = '%' + hex + encoded.slice(1)
+      }
+      if (raw.charAt(raw.length - 1) === '.') encoded = encoded.slice(0, -1) + '%2E'
+      return value.split('{sessionId}').join(encoded)
+    }
+
     function toDraft(value) {
       var v = value || {}
       return {
@@ -129,13 +148,15 @@ window.__ModuleLoader__.load({
         review: modelKey(v.reviewProvider, v.reviewModel),
         orchestrator: modelKey(v.orchestratorProvider, v.orchestratorModel),
         worker: modelKey(v.workerProvider, v.workerModel),
+        workerReasoningEffort: typeof v.workerReasoningEffort === 'string' ? v.workerReasoningEffort.trim() : '',
         verbose: v.verbose !== false,
         autoLog: v.autoLog !== false,
+        experimentRecord: v.experimentRecord === true,
         resumeRoute: v.resumeRoute !== false,
         maxSubagents: numOr(v.maxSubagents, 4),
         reviewTimeoutMs: numOr(v.reviewTimeoutMs, 45000),
         minReviewChars: numOr(v.minReviewChars, 4),
-        progressFile: v.progressFile === undefined || v.progressFile === null ? '.agent-team/PROGRESS.md' : String(v.progressFile),
+        progressFile: v.progressFile === undefined || v.progressFile === null ? PROGRESS_FALLBACK : String(v.progressFile),
         skipPatterns: v.skipPatterns === undefined || v.skipPatterns === null ? '' : String(v.skipPatterns),
       }
     }
@@ -153,25 +174,36 @@ window.__ModuleLoader__.load({
           patch[role + 'Model'] = pair[1]
         }
       }
+      if (draft.workerReasoningEffort !== baseline.workerReasoningEffort) patch.workerReasoningEffort = String(draft.workerReasoningEffort || '').trim()
       if (draft.verbose !== baseline.verbose) patch.verbose = !!draft.verbose
       if (draft.autoLog !== baseline.autoLog) patch.autoLog = !!draft.autoLog
+      if (!!draft.experimentRecord !== !!baseline.experimentRecord) patch.experimentRecord = !!draft.experimentRecord
       if (draft.resumeRoute !== baseline.resumeRoute) patch.resumeRoute = !!draft.resumeRoute
       if (Number(draft.maxSubagents) !== Number(baseline.maxSubagents)) patch.maxSubagents = Number(draft.maxSubagents)
       if (Number(draft.reviewTimeoutMs) !== Number(baseline.reviewTimeoutMs)) patch.reviewTimeoutMs = Number(draft.reviewTimeoutMs)
       if (Number(draft.minReviewChars) !== Number(baseline.minReviewChars)) patch.minReviewChars = Number(draft.minReviewChars)
-      if (String(draft.progressFile) !== String(baseline.progressFile)) patch.progressFile = String(draft.progressFile || '').trim() || '.agent-team/PROGRESS.md'
+      if (String(draft.progressFile) !== String(baseline.progressFile)) patch.progressFile = String(draft.progressFile || '').trim() || PROGRESS_FALLBACK
       if (String(draft.skipPatterns) !== String(baseline.skipPatterns)) patch.skipPatterns = String(draft.skipPatterns || '')
       return patch
     }
 
     // 数值校验：返回错误字符串或 ''
-    function validateDraft(draft) {
+    function validateDraft(draft, catalog) {
       var maxSub = Number(draft.maxSubagents)
       if (!Number.isFinite(maxSub) || maxSub < 1 || maxSub > 12 || Math.round(maxSub) !== maxSub) return '最大并行子 Agent 数需为 1~12 的整数'
       var timeout = Number(draft.reviewTimeoutMs)
       if (!Number.isFinite(timeout) || timeout < 2000 || timeout > 120000) return '评审超时需为 2000~120000 之间的毫秒数'
       var minChars = Number(draft.minReviewChars)
       if (!Number.isFinite(minChars) || minChars < 0 || minChars > 500) return '最小评审长度需为 0~500 之间的数字'
+      var effort = String(draft.workerReasoningEffort || '').trim()
+      if (effort) {
+        var reasoning = workerReasoningState(catalog, draft.worker)
+        var allowed = reasoning.options.map(function (e) { return e.id })
+        if (reasoning.status !== 'supported' || allowed.indexOf(effort) < 0) {
+          var why = reasoning.status !== 'supported' ? reasoning.reason : ('当前工作模型只支持 ' + allowed.join(' / ') + '；请重新选择或跟随模型默认。')
+          return '子 Agent 思考等级不可用：' + why
+        }
+      }
       return ''
     }
 
@@ -202,7 +234,13 @@ window.__ModuleLoader__.load({
       select: { width: '100%', boxSizing: 'border-box', padding: '7px 9px', borderRadius: 8, border: '1px solid ' + C.borderStrong, background: C.bg, color: C.label, fontSize: 13, colorScheme: 'light dark' },
       input: { width: '100%', boxSizing: 'border-box', padding: '7px 9px', borderRadius: 8, border: '1px solid ' + C.borderStrong, background: C.bg, color: C.label, fontSize: 13 },
       textarea: { width: '100%', boxSizing: 'border-box', minHeight: 96, padding: '8px 10px', borderRadius: 8, border: '1px solid ' + C.borderStrong, background: C.bg, color: C.label, fontSize: 12, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', lineHeight: '18px', resize: 'vertical' },
-      check: { width: 16, height: 16, accentColor: C.brand, cursor: 'pointer', margin: 0 },
+      switchControl: { display: 'inline-flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 68, height: 30, padding: '4px 10px 4px 8px', boxSizing: 'border-box', borderRadius: 8, border: '1px solid ' + C.borderStrong, background: 'transparent', color: C.secondary, fontSize: 12, fontWeight: 550, lineHeight: '18px', fontFamily: 'inherit', cursor: 'pointer', marginLeft: 'auto', outline: 'none', userSelect: 'none', transition: 'background-color .15s ease, border-color .15s ease, color .15s ease' },
+      switchOn: { background: C.brand, borderColor: C.brand, color: '#fff' },
+      switchThumb: { display: 'inline-block', width: 12, height: 12, borderRadius: 3, background: 'currentColor', flex: '0 0 auto', opacity: 0.55, transition: 'opacity .15s ease' },
+      switchThumbOn: { opacity: 1 },
+      switchStateText: { minWidth: '1em', textAlign: 'center' },
+      switchDisabled: { opacity: 0.45, cursor: 'not-allowed' },
+      switchFocus: { outline: '2px solid ' + C.brand, outlineOffset: 2 },
       actions: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 2 },
       btnPrimary: { padding: '7px 18px', borderRadius: 8, border: 'none', background: C.brand, color: '#fff', fontSize: 13, fontWeight: 550, cursor: 'pointer' },
       btnGhost: { padding: '7px 14px', borderRadius: 8, border: '1px solid ' + C.borderStrong, background: 'transparent', color: C.label, fontSize: 13, cursor: 'pointer' },
@@ -211,6 +249,137 @@ window.__ModuleLoader__.load({
       err: { color: C.danger, fontSize: 12, lineHeight: '18px' },
       hint: { color: C.secondary, fontSize: 12, lineHeight: '18px', marginTop: 6 },
       badge: { display: 'inline-block', padding: '1px 8px', borderRadius: 999, border: '1px solid ' + C.border, fontSize: 11, color: C.secondary, marginLeft: 6 },
+    }
+
+    // ───────────── 用户可见修改：按“处”计数 ─────────────
+    // 一处 = 一个用户可见的逻辑控件。角色模型在请求里仍是 provider + model 两个字段，但只算一处。
+    // 字段顺序与 buildPatch 的插入顺序一致，保存失败提示也按这个顺序报告实际字段。
+    var PLACE_DEFS = [
+      { key: 'enabled', label: '启用多Agent协作增强', fields: ['enabled'] },
+      { key: 'mode', label: '工作模式', fields: ['mode'] },
+      { key: 'review', label: '评审模型', fields: ['reviewProvider', 'reviewModel'] },
+      { key: 'orchestrator', label: '编排模型', fields: ['orchestratorProvider', 'orchestratorModel'] },
+      { key: 'worker', label: '工作模型', fields: ['workerProvider', 'workerModel'] },
+      { key: 'workerReasoningEffort', label: '子 Agent 思考等级', fields: ['workerReasoningEffort'] },
+      { key: 'verbose', label: '对话中显示完整评审结论', fields: ['verbose'] },
+      { key: 'autoLog', label: '自动写共享进度文件', fields: ['autoLog'] },
+      { key: 'experimentRecord', label: '实验记录（独立文件）', fields: ['experimentRecord'] },
+      { key: 'resumeRoute', label: '断点续接恢复', fields: ['resumeRoute'] },
+      { key: 'maxSubagents', label: '最大并行子 Agent 数', fields: ['maxSubagents'] },
+      { key: 'reviewTimeoutMs', label: '评审超时（毫秒）', fields: ['reviewTimeoutMs'] },
+      { key: 'minReviewChars', label: '最小评审字数', fields: ['minReviewChars'] },
+      { key: 'progressFile', label: '会话进度文件路径', fields: ['progressFile'] },
+      { key: 'skipPatterns', label: '跳过评审的文本规则', fields: ['skipPatterns'] },
+    ]
+
+    // 面向保存失败提示的字段级名称：角色模型的 provider 与 model 必须能区分“哪半”未保存。
+    var FIELD_DISPLAY = {
+      enabled: '启用多Agent协作增强（enabled）',
+      mode: '工作模式（mode）',
+      reviewProvider: '评审模型的提供方（reviewProvider）',
+      reviewModel: '评审模型的模型名（reviewModel）',
+      orchestratorProvider: '编排模型的提供方（orchestratorProvider）',
+      orchestratorModel: '编排模型的模型名（orchestratorModel）',
+      workerProvider: '工作模型的提供方（workerProvider）',
+      workerModel: '工作模型的模型名（workerModel）',
+      workerReasoningEffort: '子 Agent 思考等级（workerReasoningEffort）',
+      verbose: '对话中显示完整评审结论（verbose）',
+      autoLog: '自动写共享进度文件（autoLog）',
+      experimentRecord: '实验记录（独立文件）（experimentRecord）',
+      resumeRoute: '断点续接恢复（resumeRoute）',
+      maxSubagents: '最大并行子 Agent 数（maxSubagents）',
+      reviewTimeoutMs: '评审超时（reviewTimeoutMs）',
+      minReviewChars: '最小评审字数（minReviewChars）',
+      progressFile: '会话进度文件路径（progressFile）',
+      skipPatterns: '跳过评审的文本规则（skipPatterns）',
+    }
+
+    function hasOwn(obj, key) { return Object.prototype.hasOwnProperty.call(obj || {}, key) }
+    function fieldDisplayName(key) { return FIELD_DISPLAY[key] || String(key) }
+
+    function rawReasoningEffort(draft) {
+      return String((draft && draft.workerReasoningEffort) || '').trim()
+    }
+
+    // 界面上实际生效的思考等级：只有当前工作模型明确支持该等级时才保留，否则显示/提交为“跟随模型默认”。
+    function effectiveReasoningEffort(draft, catalog) {
+      var raw = rawReasoningEffort(draft)
+      if (!raw) return ''
+      var state = workerReasoningState(catalog, draft && draft.worker)
+      if (state.status !== 'supported') return ''
+      return state.options.some(function (e) { return e.id === raw }) ? raw : ''
+    }
+
+    // 旧值失效（或切换工作模型后失效）触发的自动规范化不改变草稿里的原始字段，因此不算用户修改。
+    // 只有用户真的通过思考等级控件选了一个不同的可见值（含显式选回“跟随模型默认”）才算一处。
+    function isEffortUserChange(current, baseline, catalog, patch) {
+      if (!hasOwn(patch, 'workerReasoningEffort')) return false
+      var rawCurrent = rawReasoningEffort(current)
+      var rawBaseline = rawReasoningEffort(baseline)
+      if (rawCurrent === rawBaseline) return false
+      var effectiveCurrent = effectiveReasoningEffort(current, catalog)
+      var effectiveBaseline = effectiveReasoningEffort(baseline, catalog)
+      if (effectiveCurrent === effectiveBaseline) return false
+      // 清空只有在用户显式把草稿选成空值（而不是值随模型失效）时才算用户修改。
+      if (effectiveCurrent === '') return rawCurrent === ''
+      return true
+    }
+
+    // 返回 [{ key, label, fields }]：fields 是实际请求 patch 中属于这一处的字段（角色模型为成对的提供方+模型）。
+    function describeChangedPlaces(patch, effortIsUserChange) {
+      var p = patch || {}
+      var places = []
+      for (var i = 0; i < PLACE_DEFS.length; i++) {
+        var def = PLACE_DEFS[i]
+        if (def.key === 'workerReasoningEffort') {
+          if (effortIsUserChange && hasOwn(p, 'workerReasoningEffort')) places.push({ key: def.key, label: def.label, fields: ['workerReasoningEffort'] })
+          continue
+        }
+        var fields = []
+        for (var j = 0; j < def.fields.length; j++) if (hasOwn(p, def.fields[j])) fields.push(def.fields[j])
+        if (fields.length) places.push({ key: def.key, label: def.label, fields: fields })
+      }
+      return places
+    }
+
+    // 共享开关控件：受控 button[role=switch]，不画勾；开/关同时用底色与「开/关」文字表达。
+    // props: { checked, onChange(nextChecked), disabled, label }。只调用 onChange，不自行保存，draft 语义由设置页负责。
+    function Switch(props) {
+      var checked = !!props.checked
+      var disabled = !!props.disabled
+      var focusState = React.useState(false)
+      var focused = focusState[0]
+      var setFocused = focusState[1]
+      function activate() {
+        if (disabled) return
+        if (typeof props.onChange === 'function') props.onChange(!checked)
+      }
+      function onClick(e) {
+        if (e && typeof e.preventDefault === 'function') e.preventDefault()
+        activate()
+      }
+      function onKeyDown(e) {
+        var key = e && e.key
+        if (key !== ' ' && key !== 'Spacebar' && key !== 'Space' && key !== 'Enter') return
+        if (typeof e.preventDefault === 'function') e.preventDefault()
+        if (e.repeat) return
+        activate()
+      }
+      return h('button', {
+        type: 'button',
+        role: 'switch',
+        'aria-checked': checked,
+        'aria-label': props.label,
+        disabled: disabled,
+        onClick: onClick,
+        onKeyDown: onKeyDown,
+        onFocus: function () { setFocused(true) },
+        onBlur: function () { setFocused(false) },
+        style: Object.assign({}, S.switchControl, checked ? S.switchOn : null, disabled ? S.switchDisabled : null, focused ? S.switchFocus : null),
+      },
+        h('span', { 'aria-hidden': true, style: Object.assign({}, S.switchThumb, checked ? S.switchThumbOn : null) }),
+        h('span', { 'aria-hidden': true, style: S.switchStateText }, checked ? '开' : '关')
+      )
     }
 
     function Row(props) {
@@ -282,12 +451,83 @@ window.__ModuleLoader__.load({
             id: m.id,
             name: m.name || m.id,
             value: modelKey(g.id, m.id),
+            reasoning: m.reasoning && typeof m.reasoning === 'object' ? m.reasoning : null,
           })
         }
       }
       return out
     }
 
+    // 读模型目录的 reasoning.efforts；只返回真实声明并去重的 id，不制造任何默认等级。
+    function reasoningOptionsForModel(model) {
+      var reasoning = model && model.reasoning
+      var out = []
+      var seen = {}
+      if (reasoning && Array.isArray(reasoning.efforts)) {
+        for (var i = 0; i < reasoning.efforts.length; i++) {
+          var effort = reasoning.efforts[i]
+          var id = typeof effort === 'string' ? effort : (effort && effort.id)
+          id = String(id || '').trim()
+          if (!id || seen[id]) continue
+          seen[id] = true
+          var name = typeof effort === 'object' && effort.name ? String(effort.name) : id
+          out.push({ id: id, name: name, description: effort && effort.description ? String(effort.description) : '' })
+        }
+      }
+      return out
+    }
+
+    // 与 Host pickRoleModel(role=worker) 保持同一评分规则，仅为“自动识别”时解析实际轻量模型。
+    function pickAutoWorker(flat) {
+      var best = null
+      var bestScore = 0
+      for (var i = 0; i < flat.length; i++) {
+        var e = flat[i]
+        var id = String(e.id || '').toLowerCase()
+        var nm = String(e.name || '').toLowerCase()
+        var score = 0
+        if (/flash/.test(id)) score = 100
+        else if (/flash/.test(nm)) score = 90
+        else if (/(mini|small|lite|haiku|air|nano)/.test(id) || /(mini|small|lite|haiku|air|nano)/.test(nm)) score = 45
+        if (/(\bpro\b|opus|max\b|reasoner|thinking)/.test(id)) score -= 60
+        if (/(\bpro\b|opus|max\b|reasoner|thinking)/.test(nm)) score -= 30
+        if (score > bestScore) { bestScore = score; best = e }
+      }
+      return best
+    }
+
+    // 三态能力：只有 supported 才能选择/保存；unsupported（目录成功解析但该模型无 reasoning）
+    // 与 unknown（目录加载失败/找不到/自动识别无法解析）都只能省略 reasoning_effort。
+    function workerReasoningState(catalog, workerValue) {
+      function state(status, options, reason) { return { status: status, options: options || [], reason: reason || '' } }
+      if (!catalog || typeof catalog !== 'object') return state('unknown', [], '模型目录尚未加载，无法确认当前工作模型的思考等级。')
+      if (catalog.status === 'loading') return state('unknown', [], '模型目录正在加载，暂时无法确认当前工作模型的思考等级。')
+      if (catalog.status === 'error') return state('unknown', [], '模型目录加载失败，无法确认当前工作模型的思考等级。')
+      if (catalog.status !== undefined && catalog.status !== 'ready') return state('unknown', [], '模型目录尚未就绪，无法确认当前工作模型的思考等级。')
+      if (!Array.isArray(catalog.groups)) return state('unknown', [], '模型目录信息不完整，无法确认当前工作模型的思考等级。')
+      var flat = flattenModels(catalog.groups)
+      var pair = parseModelKey(workerValue)
+      var picked = pair[0] && pair[1] ? null : pickAutoWorker(flat)
+      if (!pair[0] && !pair[1]) {
+        if (!picked) return state('unknown', [], '工作模型为「自动识别」，但当前目录没有可解析的轻量工作模型，无法确认其思考等级。')
+      } else if (!pair[0] || !pair[1]) {
+        return state('unknown', [], '当前工作模型配置不完整，无法确认其思考等级。')
+      } else {
+        for (var i = 0; i < flat.length; i++) {
+          if (flat[i].groupId === pair[0] && flat[i].id === pair[1]) { picked = flat[i]; break }
+        }
+        if (!picked) return state('unknown', [], '模型目录中找不到当前工作模型，无法确认其思考等级。')
+      }
+      if (!picked.reasoning) return state('unsupported', [], '当前工作模型明确不支持思考等级，不能传入 reasoning_effort。')
+      if (!Array.isArray(picked.reasoning.efforts)) return state('unknown', [], '模型目录中的思考等级信息不完整，无法确认可用等级。')
+      var opts = reasoningOptionsForModel(picked)
+      if (!opts.length) return state('unsupported', [], '当前工作模型没有可选的思考等级，不能传入 reasoning_effort。')
+      return state('supported', opts, '')
+    }
+
+    function workerReasoningOptions(catalog, workerValue) {
+      return workerReasoningState(catalog, workerValue).options
+    }
     function ModelSelect(props) {
       // props: { value, onChange, catalog, disabled }
       var value = props.value || ''
@@ -348,16 +588,27 @@ window.__ModuleLoader__.load({
       var writable = ready && snapshot.writable === true
       var baseline = toDraft(snapshot && snapshot.value)
       var current = draft || baseline
-      var patch = buildPatch(current, baseline)
-      var dirtyCount = Object.keys(patch).length
+      var reasoningState = workerReasoningState(cat, current.worker)
+      var savedReasoning = String(current.workerReasoningEffort || '').trim()
+      var normalizedEffort = effectiveReasoningEffort(current, cat)
+      // 页面从不展示/保存旧的非空失效值：保存任何修改都会把它规范化为“省略”。
+      var currentForSave = Object.assign({}, current, { workerReasoningEffort: normalizedEffort })
+      var patch = buildPatch(currentForSave, baseline)
+      var hasPendingChanges = Object.keys(patch).length > 0
+      var effortUserChanged = isEffortUserChange(current, baseline, cat, patch)
+      var dirtyPlaces = describeChangedPlaces(patch, effortUserChanged)
+      var dirtyCount = dirtyPlaces.length
+      // 实际 patch 会提交 workerReasoningEffort（清空失效值），但这不是用户修改，不混进处数。
+      var autoNormalizesEffort = hasOwn(patch, 'workerReasoningEffort') && !effortUserChanged
+      var onlyAutoNormalizesEffort = hasPendingChanges && dirtyCount === 0 && autoNormalizesEffort
       var disabled = !writable || busy
 
       function update(fields) {
         setDraft(Object.assign({}, current, fields))
         if (status) setStatus(null)
       }
-      function toggle(key) {
-        return function () { update({ [key]: !current[key] }) }
+      function setFlag(key) {
+        return function (next) { update({ [key]: typeof next === 'boolean' ? next : !current[key] }) }
       }
       function num(key) {
         return function (e) {
@@ -367,17 +618,24 @@ window.__ModuleLoader__.load({
       }
 
       function onSave() {
-        var verr = validateDraft(current)
+        var verr = validateDraft(currentForSave, cat)
         if (verr) { setStatus({ kind: 'error', message: verr }); return }
-        var p = buildPatch(current, baseline)
+        var p = buildPatch(currentForSave, baseline)
         if (!Object.keys(p).length) { setStatus({ kind: 'info', message: '没有需要保存的修改。' }); return }
+        var savedPlaces = dirtyPlaces
+        var normalizesEffort = autoNormalizesEffort
         setBusy(true)
         setStatus(null)
         Promise.resolve().then(function () { return props.saveChanges(p) }).then(function (res) {
           setBusy(false)
           if (res && res.ok) {
             setDraft(null)
-            setStatus({ kind: 'ok', message: '已保存。新设置立即生效，用于之后的评审与路由。' })
+            var okMessage = savedPlaces.length > 0
+              ? '已保存 ' + savedPlaces.length + ' 处修改：' + savedPlaces.map(function (place) { return place.label }).join('、') + '。'
+              : '已保存。'
+            if (normalizesEffort) okMessage += '同时将失效的思考等级重置为跟随模型默认。'
+            okMessage += '新设置立即生效，用于之后的评审与路由。'
+            setStatus({ kind: 'ok', message: okMessage })
           } else {
             setStatus({ kind: 'error', message: '保存失败：' + String(res && res.error || '未知错误') })
           }
@@ -424,6 +682,30 @@ window.__ModuleLoader__.load({
         })
       })
 
+      // 仅子 Agent（worker）的思考等级：位于「模型分工」卡片三行模型选择下方，不改 L0/L1 主会话。
+      var reasoningChoices = reasoningState.options
+      var reasoningEffort = normalizedEffort
+      var reasoningSelectOptions = [h('option', { key: '__model_default__', value: '' }, '跟随所选模型默认（不传）')]
+      reasoningSelectOptions = reasoningSelectOptions.concat(reasoningChoices.map(function (e) {
+        var label = e.name && e.name !== e.id ? e.name + '（' + e.id + '）' : e.id
+        return h('option', { key: e.id, value: e.id }, label)
+      }))
+      var reasoningDesc = '用于 L2 编排者通过 subagent 派发给子 Agent（worker）的调用，不改变 L0/L1 主会话的思考等级。只有当前工作模型明确返回可选思考等级时才启用；未知或不支持时不传 reasoning_effort，跟随模型默认。'
+      if (reasoningState.status !== 'supported') reasoningDesc += ' ' + reasoningState.reason
+      else if (savedReasoning && normalizedEffort !== savedReasoning) reasoningDesc += ' 已保存的「' + savedReasoning + '」当前不可用，保存后将清空为跟随模型默认（不传）。'
+      var workerReasoningRow = h(Row, {
+        key: 'worker-reasoning',
+        title: '子 Agent 思考等级',
+        desc: reasoningDesc,
+        control: h('select', {
+          value: reasoningEffort,
+          disabled: disabled || reasoningState.status !== 'supported',
+          onChange: function (e) { update({ workerReasoningEffort: e.target.value }) },
+          style: S.select,
+          'aria-label': '子 Agent 思考等级',
+        }, reasoningSelectOptions),
+      })
+
       var catalogHint
       if (cat.status === 'loading') catalogHint = '正在加载可用模型列表…'
       else if (cat.status === 'error') catalogHint = '模型目录加载失败（' + cat.error + '）。仍可保留「自动识别」，或稍后重新打开此页面重试。'
@@ -434,7 +716,7 @@ window.__ModuleLoader__.load({
           title: '启用多Agent协作增强',
           desc: '关闭后插件完全透明放行：不评审、不切换模型、不注入任何内容。',
           first: true,
-          control: h('input', { type: 'checkbox', checked: !!current.enabled, disabled: disabled, onChange: toggle('enabled'), style: Object.assign({}, S.check, { display: 'block', marginLeft: 'auto' }), 'aria-label': '启用多Agent协作增强' }),
+          control: h(Switch, { checked: !!current.enabled, disabled: disabled, label: '启用多Agent协作增强', onChange: setFlag('enabled') }),
         }),
         h(Row, {
           title: '工作模式',
@@ -452,6 +734,7 @@ window.__ModuleLoader__.load({
       var cardModels = h('div', { key: 'models', style: S.card },
         h('div', { style: S.cardTitle }, '模型分工'),
         modelRows,
+        workerReasoningRow,
         h('div', { style: S.hint }, catalogHint)
       )
 
@@ -461,17 +744,22 @@ window.__ModuleLoader__.load({
           title: '对话中显示完整评审结论',
           desc: '开启时在评审结果卡中附上评审给出的分工建议（L2）；关闭时只显示等级、理由与路由，减少对话噪音。',
           first: true,
-          control: h('input', { type: 'checkbox', checked: !!current.verbose, disabled: disabled, onChange: toggle('verbose'), style: Object.assign({}, S.check, { display: 'block', marginLeft: 'auto' }), 'aria-label': '对话中显示完整评审结论' }),
+          control: h(Switch, { checked: !!current.verbose, disabled: disabled, label: '对话中显示完整评审结论', onChange: setFlag('verbose') }),
         }),
         h(Row, {
           title: '自动写共享进度文件',
           desc: '开启时自动把子 Agent 的启动 / 结束与结果摘要追加到共享进度文件，便于主编排者与子 Agent 共享进度；不改变子 Agent 的提示词。',
-          control: h('input', { type: 'checkbox', checked: !!current.autoLog, disabled: disabled, onChange: toggle('autoLog'), style: Object.assign({}, S.check, { display: 'block', marginLeft: 'auto' }), 'aria-label': '自动写共享进度文件' }),
+          control: h(Switch, { checked: !!current.autoLog, disabled: disabled, label: '自动写共享进度文件', onChange: setFlag('autoLog') }),
+        }),
+        h(Row, {
+          title: '实验记录（独立文件）',
+          desc: '开启后仅由主会话模型（lead）在独立文件 .agent-team/EXPERIMENT-LOG.md 记录实验，不写入共享进度文件；关闭时不创建文件、不注入记录规则、不占上下文，已有文件不会删除。同一工作区共用一份，不按会话拆分，也没有路径输入框。',
+          control: h(Switch, { checked: !!current.experimentRecord, disabled: disabled, label: '实验记录（独立文件）', onChange: setFlag('experimentRecord') }),
         }),
         h(Row, {
           title: '断点续接恢复',
           desc: '会话因余额不足、断网等中断后，发送「继续 / 接着 / 接续」等续接指令时，自动恢复中断前的路由等级与子 Agent 分工继续推进，而不是按孤立短消息重新评审；与任务无关的新消息（如「你好」）仍会正常重新评审。',
-          control: h('input', { type: 'checkbox', checked: !!current.resumeRoute, disabled: disabled, onChange: toggle('resumeRoute'), style: Object.assign({}, S.check, { display: 'block', marginLeft: 'auto' }), 'aria-label': '断点续接恢复' }),
+          control: h(Switch, { checked: !!current.resumeRoute, disabled: disabled, label: '断点续接恢复', onChange: setFlag('resumeRoute') }),
         }),
         h(Row, {
           title: '最大并行子 Agent 数',
@@ -489,9 +777,9 @@ window.__ModuleLoader__.load({
           control: h('input', { type: 'number', min: 0, max: 500, step: 1, value: current.minReviewChars, disabled: disabled, onChange: num('minReviewChars'), style: S.input, 'aria-label': '最小评审字数' }),
         }),
         h(Row, {
-          title: '共享进度文件路径',
-          desc: '相对工作目录的路径（或绝对路径）。L2 任务开始时插件会初始化它，并指示各 Agent 用它共享进度与产物索引。',
-          control: h('input', { type: 'text', value: current.progressFile, disabled: disabled, onChange: function (e) { update({ progressFile: e.target.value }) }, style: S.input, spellCheck: false, 'aria-label': '共享进度文件路径' }),
+          title: '会话进度文件路径',
+          desc: '相对工作目录的路径（或绝对路径）。默认模板含 {sessionId}：每个主会话各有独立进度文件，不读取其它会话；删掉占位符可显式设回固定共享路径。L2 任务开始时初始化，超过 Host 的 progressMaxChars / progressMaxEntries 时则仅把最旧记录移入同会话 archive。',
+          control: h('input', { type: 'text', value: current.progressFile, disabled: disabled, onChange: function (e) { update({ progressFile: e.target.value }) }, style: S.input, spellCheck: false, 'aria-label': '会话进度文件路径' }),
         })
       )
 
@@ -525,10 +813,10 @@ window.__ModuleLoader__.load({
         h('div', { style: S.actions },
           h('button', {
             type: 'button',
-            disabled: disabled || dirtyCount === 0,
+            disabled: disabled || !hasPendingChanges,
             onClick: onSave,
-            style: (disabled || dirtyCount === 0) ? Object.assign({}, S.btnPrimary, S.btnDisabled) : S.btnPrimary,
-          }, busy ? '保存中…' : (dirtyCount > 0 ? '保存设置（' + dirtyCount + ' 项修改）' : '保存设置')),
+            style: (disabled || !hasPendingChanges) ? Object.assign({}, S.btnPrimary, S.btnDisabled) : S.btnPrimary,
+          }, busy ? '保存中…' : (!hasPendingChanges ? '保存设置' : (onlyAutoNormalizesEffort ? '保存设置（仅自动规范化）' : '保存设置（' + dirtyCount + ' 处修改）'))),
           h('button', {
             type: 'button',
             disabled: disabled || !draft,
@@ -537,6 +825,7 @@ window.__ModuleLoader__.load({
           }, '重置未保存的修改'),
           !writable ? h('span', { style: S.hint }, '当前配置为只读，无法修改。') : null
         ),
+        autoNormalizesEffort ? h('div', { style: S.hint }, '保存时将失效的思考等级重置为跟随模型默认（自动规范化，不计入修改处数）。') : null,
         statusNode
       )
 
@@ -1159,9 +1448,9 @@ window.__ModuleLoader__.load({
     function BoardTab(props) {
       var cfgSnap = (typeof props.useConfigForm === 'function') ? props.useConfigForm(function (v) { return v }) : null
       var cfgValue = (cfgSnap && cfgSnap.status === 'ready' && cfgSnap.value) ? cfgSnap.value : null
-      var progressFile = (cfgValue && typeof cfgValue.progressFile === 'string' && cfgValue.progressFile.trim()) ? cfgValue.progressFile.trim() : PROGRESS_FALLBACK
-
       var sessionId = props.sessionId
+      var progressTemplate = (cfgValue && typeof cfgValue.progressFile === 'string' && cfgValue.progressFile.trim()) ? cfgValue.progressFile.trim() : PROGRESS_FALLBACK
+      var progressFile = expandProgressFile(progressTemplate, sessionId)
       var t = props.usageText || defaultCopy
       var sessionsState = (typeof props.useSessions === 'function') ? props.useSessions(function (s) { return s }) : null
       var projected = (typeof props.useProjection === 'function') ? props.useProjection(USAGE_KEY) : null
@@ -1285,7 +1574,7 @@ window.__ModuleLoader__.load({
       )
 
       var sourceInfo = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
-        h('div', { style: B.sub }, '共享进度文件：', h('span', { style: B.mono }, progressFile)),
+        h('div', { style: B.sub }, '当前会话进度文件：', h('span', { style: B.mono }, progressFile)),
         (file.abs && file.abs !== progressFile) ? h('div', { style: B.sub }, '实际路径：', h('span', { style: B.mono }, file.abs)) : null,
         h('div', { style: B.sub },
           '子 Agent 状态实时来自会话投影；进度文件 ' + Math.round(PANEL_POLL_MS / 1000) + ' 秒自动刷新'
@@ -1297,7 +1586,7 @@ window.__ModuleLoader__.load({
       var banner = null
       if (file.status === 'missing') {
         banner = h('div', { style: Object.assign({}, B.card, { borderStyle: 'dashed' }) },
-          h('div', { style: B.empty }, '尚未生成共享进度文件「' + progressFile + '」。'),
+          h('div', { style: B.empty }, '尚未生成当前会话进度文件「' + progressFile + '」。'),
           h('div', { style: B.empty }, '它在 L2 复杂任务开始时由编排模型自动初始化（或由主 Agent 按需创建）；L0/L1 任务、仅建议模式不会创建它。')
         )
       } else if (file.status === 'error' || (file.error && !file.text)) {
@@ -1414,27 +1703,42 @@ window.__ModuleLoader__.load({
 
       function saveChanges(patch) {
         var keys = Object.keys(patch || {})
-        var saved = 0
+        var savedFields = []
         var chain = Promise.resolve(true)
-        keys.forEach(function (key) {
+        keys.forEach(function (key, index) {
           chain = chain.then(function () {
-            return Promise.resolve(form.set(key, patch[key])).then(function (res) {
+            return Promise.resolve().then(function () { return form.set(key, patch[key]) }).then(function (res) {
               if (res === false) {
-                var e = new Error('字段 ' + key + ' 未被接受（可能配置为只读或校验未通过）')
+                var e = new Error('未被接受，可能配置为只读或校验未通过')
                 e.field = key
-                e.saved = saved
+                e.reason = e.message
                 throw e
               }
-              saved += 1
+              savedFields.push(key)
+            }, function (err) {
+              var thrown = new Error(String(err && err.message || err || '未知错误'))
+              thrown.field = key
+              thrown.reason = '保存时出错：' + thrown.message
+              throw thrown
             })
           })
         })
-        return chain.then(function () { return { ok: true } }, function (err) {
-          var msg = String(err && err.message || err)
-          if (err && typeof err.field === 'string') {
-            msg = '已保存 ' + (err.saved || 0) + ' 项；' + msg + '，后续字段未提交，请检查后重试'
+        return chain.then(function () {
+          return { ok: true, saved: savedFields.length, savedFields: savedFields.slice() }
+        }, function (err) {
+          var saved = savedFields.slice()
+          var failedField = err && typeof err.field === 'string' ? err.field : null
+          if (!failedField) {
+            return { ok: false, error: String(err && err.message || err || '未知错误'), saved: saved.length, savedFields: saved, field: null, pendingFields: keys.slice(saved.length) }
           }
-          return { ok: false, error: msg, saved: (err && err.saved) || 0, field: (err && err.field) || null }
+          var failedIndex = keys.indexOf(failedField)
+          var pendingFields = failedIndex >= 0 ? keys.slice(failedIndex + 1) : []
+          var sections = []
+          sections.push(saved.length ? '已保存字段：' + saved.map(fieldDisplayName).join('、') : '尚未保存任何字段')
+          sections.push('未保存字段：' + fieldDisplayName(failedField) + '，' + String(err.reason || '保存失败'))
+          if (pendingFields.length) sections.push('后续未提交字段：' + pendingFields.map(fieldDisplayName).join('、'))
+          sections.push('请检查后重试')
+          return { ok: false, error: sections.join('；'), saved: saved.length, savedFields: saved, field: failedField, pendingFields: pendingFields }
         })
       }
 
@@ -1517,6 +1821,13 @@ window.__ModuleLoader__.load({
       planEmptyNote: planEmptyNote,
       rowStatus: rowStatus,
       createRefreshMachine: createRefreshMachine,
+      expandProgressFile: expandProgressFile,
+      flattenModels: flattenModels,
+      workerReasoningState: workerReasoningState,
+      workerReasoningOptions: workerReasoningOptions,
+      toDraft: toDraft,
+      buildPatch: buildPatch,
+      validateDraft: validateDraft,
       formatTokens: formatTokens,
       modelLines: modelLines,
       defaultCopy: defaultCopy,
@@ -1531,6 +1842,10 @@ window.__ModuleLoader__.load({
       reviewSnapshotFromEvent: reviewSnapshotFromEvent,
       reviewConversationDefinition: reviewConversationDefinition,
       SettingsSection: SettingsSection,
+      Switch: Switch,
+      describeChangedPlaces: describeChangedPlaces,
+      isEffortUserChange: isEffortUserChange,
+      fieldDisplayName: fieldDisplayName,
       resolveFilesApi: resolveFilesApi,
       constants: { TAB_ID: TAB_ID, TAB_KIND: TAB_KIND, PROGRESS_FALLBACK: PROGRESS_FALLBACK, PROGRESS_MAX_LINES: PROGRESS_MAX_LINES, PANEL_POLL_MS: PANEL_POLL_MS, REFRESH_MIN_BUSY_MS: REFRESH_MIN_BUSY_MS, REFRESH_DONE_MS: REFRESH_DONE_MS, ROUTE_CONTEXT_NAME: ROUTE_CONTEXT_NAME, ROUTE_RECORD_PREFIX: ROUTE_RECORD_PREFIX, REVIEW_KIND: REVIEW_KIND, REVIEW_ID_PREFIX: REVIEW_ID_PREFIX },
     }

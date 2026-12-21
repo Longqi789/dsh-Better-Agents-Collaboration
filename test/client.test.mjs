@@ -11,7 +11,7 @@ const ROUTE_NAME = 'better-agents-collaboration:route'
 const PREFIX = 'BA_COLLAB_ROUTE_V1 '
 const REVIEW_KIND = 'better-agents-collaboration-review'
 
-function loadClient() {
+function loadClient(extraHooks = {}) {
   const code = fs.readFileSync(path.join(ROOT, 'client.js'), 'utf8')
   let moduleDef
   const window = { __ModuleLoader__: { load(def) { moduleDef = def } } }
@@ -22,6 +22,7 @@ function loadClient() {
     createElement(type, props, ...children) {
       return { type, props: props || {}, children: children.flat(Infinity) }
     },
+    ...extraHooks,
   }
   const exports = moduleDef.factory(id => {
     if (id === 'react') return React
@@ -603,4 +604,920 @@ test('刷新状态机：busy→done→idle 全链路、防重入、无起点 fin
   m3.dispose()
   await sleep(60)
   assert.equal(m3.box.current, 'busy', 'dispose 后计时器不落地，状态不再变化')
+})
+
+// ───────── 会话隔离进度路径与子 Agent 思考等级设置 ─────────
+
+test('会话进度模板按 sessionId 展开，不同会话路径不同；空会话和固定路径保持兼容', () => {
+  const tpl = '.agent-team/sessions/{sessionId}/PROGRESS.md'
+  assert.equal(api.expandProgressFile(tpl, 's-one'), '.agent-team/sessions/s-one/PROGRESS.md')
+  assert.equal(api.expandProgressFile(tpl, 's-two'), '.agent-team/sessions/s-two/PROGRESS.md')
+  assert.notEqual(api.expandProgressFile(tpl, 's-one'), api.expandProgressFile(tpl, 's-two'))
+  assert.equal(api.expandProgressFile(tpl, 's/1 a?'), '.agent-team/sessions/s%2F1%20a%3F/PROGRESS.md')
+  assert.equal(api.expandProgressFile(tpl, ''), tpl, '空 sid 不产生共享或越界路径')
+  assert.equal(api.expandProgressFile('.agent-team/custom.md', 's-one'), '.agent-team/custom.md', '固定兼容路径不展开')
+  assert.ok(api.constants.PROGRESS_FALLBACK.indexOf('{sessionId}') >= 0, '默认模板必须按会话隔离')
+})
+
+function makeSettingsHarness(cat, rawConfig, options = {}) {
+  const states = [cat]
+  let cursor = 0
+  let saved = null
+  const calls = []
+  const hooks = {
+    useState(initial) {
+      const i = cursor++
+      if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial
+      return [states[i], (next) => { states[i] = typeof next === 'function' ? next(states[i]) : next }]
+    },
+    useEffect() {},
+    useMemo(fn) { return fn() },
+  }
+  const hooked = loadClient(hooks)
+  const snapshot = { status: 'ready', writable: options.writable !== false, value: rawConfig }
+  function render() {
+    cursor = 0
+    return hooked.api.SettingsSection({
+      useConfigForm(selector) { return selector(snapshot) },
+      pluginCtx: { remote: { models: { catalog: async () => ({ value: { groups: cat.groups || [] } }) } } },
+      saveChanges: async (patch) => {
+        saved = patch
+        calls.push(patch)
+        if (typeof options.save === 'function') return options.save(patch)
+        return { ok: true }
+      },
+    })
+  }
+  function rows(root) {
+    const cards = root.children.filter((n) => n && n.type === 'div' && Array.isArray(n.children) && n.children.some((c) => c && c.type === 'div' && Array.isArray(c.children) && c.children.includes('模型分工')))
+    assert.equal(cards.length, 1, '应只有一张「模型分工」卡')
+    return cards[0].children.filter((c) => c && c.props && typeof c.props.title === 'string')
+  }
+  return { render, rows, saved: () => saved, calls, hooked, snapshot }
+}
+
+function collectButtons(node, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (node.type === 'button') out.push(node)
+  if (Array.isArray(node.children)) for (const child of node.children) collectButtons(child, out)
+  return out
+}
+
+function collectSwitches(hooked, node, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) { for (const child of node) collectSwitches(hooked, child, out); return out }
+  if (node.type === hooked.api.Switch) out.push(node)
+  if (Array.isArray(node.children)) for (const child of node.children) collectSwitches(hooked, child, out)
+  // Row 是函数组件，假 React 不展开它；开关等控件位于 Row 元素的 props.control 中。
+  if (node.props && node.props.control) collectSwitches(hooked, node.props.control, out)
+  return out
+}
+
+function buttonByText(root, text) {
+  return collectButtons(root).find((b) => textOf(b).includes(text))
+}
+
+function statusNode(root) {
+  let found = null
+  walk(root, (n) => { if (n.props && n.props.role === 'status') found = n })
+  return found
+}
+
+function rowByTitle(root, title) {
+  let found = null
+  walk(root, (n) => {
+    if (n.props && n.props.title === title && n.props.control && typeof n.props.desc === 'string') found = n
+  })
+  return found
+}
+
+function cardRows(root, title) {
+  const card = root.children.find((c) => c && Array.isArray(c.children) && c.children.some((x) => x && Array.isArray(x.children) && x.children.includes(title)))
+  assert.ok(card, '应存在「' + title + '」卡')
+  return card.children.filter((c) => c && c.props && typeof c.props.title === 'string')
+}
+
+function makeSwitchHarness() {
+  const states = []
+  let cursor = 0
+  const hooks = {
+    useState(initial) {
+      const i = cursor++
+      if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial
+      return [states[i], (next) => { states[i] = typeof next === 'function' ? next(states[i]) : next }]
+    },
+  }
+  const hooked = loadClient(hooks)
+  function render(props) {
+    cursor = 0
+    return hooked.api.Switch(props)
+  }
+  return { render }
+}
+
+function settingsCatalog() {
+  return { status: 'ready', groups: [
+    { id: 'revp', name: 'Review Provider', models: [
+      { id: 'review-main', name: 'Review Main' },
+      { id: 'review-next', name: 'Review Next' },
+    ] },
+    { id: 'orgp', name: 'Orchestrator Provider', models: [
+      { id: 'orch-main', name: 'Orch Main' },
+      { id: 'orch-next', name: 'Orch Next' },
+    ] },
+    { id: 'prov', name: 'Worker Provider', models: [
+      { id: 'dyn', name: 'Dynamic', reasoning: { efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高' }] } },
+      { id: 'plain', name: 'Plain' },
+    ] },
+  ] }
+}
+
+function settingsConfig(extra = {}) {
+  return {
+    enabled: true,
+    mode: 'auto',
+    reviewProvider: 'revp', reviewModel: 'review-main',
+    orchestratorProvider: 'orgp', orchestratorModel: 'orch-main',
+    workerProvider: 'prov', workerModel: 'dyn', workerReasoningEffort: '',
+    verbose: true, autoLog: true, resumeRoute: true,
+    maxSubagents: 4, reviewTimeoutMs: 45000, minReviewChars: 4,
+    skipPatterns: '',
+    ...extra,
+  }
+}
+
+function settle() {
+  return new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+// 通过真实的 apply() 取得客户端闭包里的 saveChanges，仅注入假的 form.set；不接触真实配置。
+function makeSaveChangesFace(handler) {
+  const registrations = []
+  const ctx = {
+    effect(fn) { return fn() },
+    configForms: {
+      get(namespace) {
+        assert.equal(namespace, NS)
+        return { set(key, value) { return handler(key, value) } }
+      },
+      whileServed(namespaces, fn) { assert.deepEqual(Array.from(namespaces), [NS]); return fn() },
+    },
+    uiConversation: { events: { register() { return () => {} } } },
+    slots: {
+      inject(name, fn) { return fn() },
+      register(descriptor, component) { registrations.push({ descriptor, component }); return () => {} },
+    },
+    sidebarRightTabs: { register() { return () => {} } },
+  }
+  client.exports.apply(ctx)
+  const section = registrations.find((r) => r.descriptor.name === 'settings.section' && r.descriptor.id === NS)
+  assert.ok(section, '应注册设置节')
+  return section.descriptor.inject()
+}
+
+test('模型目录保留 reasoning 能力：只信真实声明，三态不制造默认等级', () => {
+  const catalog = { status: 'ready', groups: [{ id: 'prov', name: 'Provider', models: [
+    { id: 'dyn', name: 'Dynamic', reasoning: { efforts: [{ id: 'low', name: '低', description: '低档' }, { id: 'high', name: '高' }, 'high'] } },
+    { id: 'plain', name: 'Plain' },
+    { id: 'odd', name: 'Odd', reasoning: { efforts: 'bad' } },
+  ] }] }
+  const flat = api.flattenModels(catalog.groups)
+  assert.ok(flat[0].reasoning, 'flattenModels 不得丢弃 reasoning')
+  assert.deepEqual(plain(flat.map((m) => m.value)), ['prov :: dyn', 'prov :: plain', 'prov :: odd'])
+  assert.deepEqual(plain(api.workerReasoningOptions(catalog, 'prov :: dyn')), [
+    { id: 'low', name: '低', description: '低档' }, { id: 'high', name: '高', description: '' },
+  ])
+  assert.equal(api.workerReasoningState(catalog, 'prov :: dyn').status, 'supported')
+  const unsupported = api.workerReasoningState(catalog, 'prov :: plain')
+  assert.equal(unsupported.status, 'unsupported')
+  assert.deepEqual(plain(unsupported.options), [])
+  assert.match(unsupported.reason, /明确不支持/)
+  assert.equal(api.workerReasoningState(catalog, 'prov :: odd').status, 'unknown')
+  assert.equal(api.workerReasoningState(catalog, 'prov :: missing').status, 'unknown', '显式模型不在目录中也是未知，不能套用其他模型的等级')
+  for (const [label, cat] of [
+    ['null', null], ['loading', { status: 'loading', groups: [] }], ['error', { status: 'error', groups: [] }],
+    ['未就绪', { status: 'idle', groups: [] }], ['缺少 groups', { status: 'ready' }],
+    ['目录找不到', { status: 'ready', groups: [] }],
+  ]) {
+    const state = api.workerReasoningState(cat, 'prov :: plain')
+    assert.equal(state.status, 'unknown', label + ' 应为 unknown')
+    assert.deepEqual(plain(state.options), [], label + ' 不得给出自造等级')
+    assert.ok(state.reason.length > 0, label + ' 应解释不可用原因')
+  }
+  assert.deepEqual(plain(api.workerReasoningOptions(null, '').map((e) => e.id)), [])
+  const autoCatalog = { status: 'ready', groups: [{ id: 'workp', name: 'Work', models: [
+    { id: 'orch-pro', name: 'Orchestrator Pro' },
+    { id: 'worker-flash', name: 'Worker Flash', reasoning: { efforts: [{ id: 'minimal', name: '极简' }] } },
+  ] }] }
+  const auto = api.workerReasoningState(autoCatalog, '')
+  assert.equal(auto.status, 'supported', '自动识别按与 Host 相同规则解析出轻量工作模型')
+  assert.deepEqual(plain(auto.options.map((e) => e.id)), ['minimal'], '只能保留该模型声明的真实 id')
+  assert.equal(api.workerReasoningState({ status: 'ready', groups: [{ id: 'p', models: [{ id: 'only-pro', name: 'Only Pro' }] }] }, '').status, 'unknown')
+})
+
+test('workerReasoningEffort：草稿默认空、只提交变化、trim 后校验；未知或不支持等级不能保存/生效', () => {
+  const base = api.toDraft({ workerProvider: 'prov', workerModel: 'dyn', workerReasoningEffort: '' })
+  assert.equal(base.workerReasoningEffort, '')
+  assert.equal(api.toDraft({ workerReasoningEffort: ' high ' }).workerReasoningEffort, 'high')
+  assert.deepEqual(plain(api.buildPatch(base, base)), {}, '未修改不应提交思考等级')
+  const chosen = Object.assign({}, base, { workerReasoningEffort: 'high' })
+  assert.deepEqual(plain(api.buildPatch(chosen, base)), { workerReasoningEffort: 'high' })
+  const cleared = Object.assign({}, base, { workerReasoningEffort: '' })
+  assert.deepEqual(plain(api.buildPatch(cleared, chosen)), { workerReasoningEffort: '' }, '选回默认项提交空字符串')
+  const catalog = { status: 'ready', groups: [{ id: 'prov', name: 'Provider', models: [
+    { id: 'dyn', name: 'Dynamic', reasoning: { efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高' }] } },
+    { id: 'plain', name: 'Plain' },
+  ] }] }
+  const draft = (effort, worker = 'prov :: dyn') => Object.assign({}, base, { worker, workerReasoningEffort: effort })
+  assert.equal(api.validateDraft(draft(''), catalog), '', '空值=跟随模型默认，应可保存')
+  assert.equal(api.validateDraft(draft('high'), catalog), '', '目录声明的等级应可保存')
+  assert.match(api.validateDraft(draft('max'), catalog), /不可用/, '目录不支持的等级必须拒绝保存')
+  assert.match(api.validateDraft(draft('HIGH,'), catalog), /不可用/, '非法字符串必须拒绝保存')
+  assert.equal(api.validateDraft(draft(''), null), '', '未知目录仍可保存空值（省略）')
+  assert.match(api.validateDraft(draft('high'), null), /不可用/, '未知目录不得保存非空等级')
+  assert.match(api.validateDraft(draft('high', 'prov :: plain'), catalog), /不可用/)
+  assert.match(api.validateDraft(draft('high', 'prov :: plain'), catalog), /不支持/, '应指出明确不支持的原因')
+  for (const cat of [{ status: 'loading', groups: [] }, { status: 'error', groups: [] }]) {
+    assert.equal(api.validateDraft(draft(''), cat), '')
+    assert.match(api.validateDraft(draft('high'), cat), /不可用/)
+  }
+})
+
+test('设置页「模型分工」卡：三行模型选择下方紧接子 Agent 思考等级下拉，未知时禁用且不提供自造等级', () => {
+  const states = []
+  let cursor = 0
+  const hooks = {
+    useState(initial) {
+      const i = cursor++
+      if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial
+      return [states[i], (next) => { states[i] = typeof next === 'function' ? next(states[i]) : next }]
+    },
+    useEffect() {},
+    useMemo(fn) { return fn() },
+  }
+  const hooked = loadClient(hooks)
+  const value = api.toDraft({ enabled: true, mode: 'auto', workerProvider: 'workp', workerModel: 'worker-model', maxSubagents: 4, reviewTimeoutMs: 45000, minReviewChars: 4 })
+  const snapshot = { status: 'ready', writable: true, value }
+  const props = {
+    useConfigForm(selector) { return selector(snapshot) },
+    pluginCtx: { remote: { models: { catalog: async () => ({ value: { groups: [] } }) } } },
+    saveChanges: async () => ({ ok: true }),
+  }
+  cursor = 0
+  const root = hooked.api.SettingsSection(props)
+  const cards = root.children.filter((n) => n && n.type === 'div' && Array.isArray(n.children) && n.children.some((c) => c && c.type === 'div' && Array.isArray(c.children) && c.children.includes('模型分工')))
+  assert.equal(cards.length, 1, '应只有一张「模型分工」卡')
+  const rows = cards[0].children.filter((c) => c && c.props && typeof c.props.title === 'string')
+  assert.deepEqual(rows.map((r) => r.props.title), ['评审模型', '编排模型', '工作模型', '子 Agent 思考等级'])
+  const workerRow = rows[3]
+  assert.match(workerRow.props.desc, /L2/)
+  assert.match(workerRow.props.desc, /subagent/)
+  assert.match(workerRow.props.desc, /不改变 L0\/L1/)
+  assert.match(workerRow.props.desc, /未知或不支持时不传 reasoning_effort/)
+  assert.match(workerRow.props.desc, /无法确认|正在加载/)
+  const select = workerRow.props.control
+  assert.equal(select.type, 'select')
+  assert.equal(select.props['aria-label'], '子 Agent 思考等级')
+  assert.equal(select.props.value, '', '未知时显示空值=不传 reasoning_effort')
+  assert.equal(select.props.disabled, true, '模型目录尚未就绪时禁用选择')
+  const options = select.children.filter((c) => c && c.type === 'option')
+  assert.equal(options.length, 1)
+  assert.equal(options[0].props.value, '')
+  assert.ok(options[0].children.includes('跟随所选模型默认（不传）'))
+})
+
+test('设置页子 Agent 思考等级：仅明确支持时可选真实等级；未知/不支持/旧失效值显示清空并在保存时省略', async () => {
+  const supported = { status: 'ready', groups: [{ id: 'workp', name: 'Work', models: [
+    { id: 'worker-model', name: 'Worker Model', reasoning: { efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高' }] } },
+  ] }] }
+  const config = { enabled: true, mode: 'auto', workerProvider: 'workp', workerModel: 'worker-model', workerReasoningEffort: 'high' }
+  const ok = makeSettingsHarness(supported, config)
+  let row = ok.rows(ok.render())[3]
+  assert.equal(row.props.control.props.disabled, false)
+  assert.equal(row.props.control.props.value, 'high')
+  assert.deepEqual(plain(row.props.control.children.filter((c) => c.type === 'option').map((o) => o.props.value)), ['', 'low', 'high'], '只展示目录声明的真实等级')
+  assert.match(row.props.desc, /只有当前工作模型明确返回可选思考等级时才启用/)
+  assert.match(row.props.desc, /未知或不支持时不传 reasoning_effort/)
+
+  const staleButSupported = { status: 'ready', groups: [{ id: 'workp', models: [{ id: 'worker-model', name: 'Worker Model', reasoning: { efforts: [{ id: 'low', name: '低' }] } }] }] }
+  const plainCatalog = { status: 'ready', groups: [{ id: 'workp', models: [{ id: 'worker-model', name: 'Worker Model' }] }] }
+  for (const [label, cat, pattern, disabled, expectedOptions = ['']] of [
+    ['明确非推理', plainCatalog, /明确不支持/, true],
+    ['加载中', { status: 'loading', groups: [] }, /正在加载/, true],
+    ['目录加载失败', { status: 'error', groups: [] }, /加载失败/, true],
+    ['目录找不到模型', { status: 'ready', groups: [] }, /找不到当前工作模型/, true],
+    ['受支持但旧值失效', staleButSupported, /已保存的「high」当前不可用/, false, ['', 'low']],
+  ]) {
+    const h = makeSettingsHarness(cat, config)
+    const root = h.render()
+    row = h.rows(root)[3]
+    const sel = row.props.control
+    assert.equal(sel.props.value, '', label + '：旧非空值不得回显为可选值')
+    assert.equal(sel.props.disabled, disabled, label + '：禁用状态')
+    assert.match(row.props.desc, pattern)
+    assert.deepEqual(plain(sel.children.filter((c) => c.type === 'option').map((o) => o.props.value)), expectedOptions, label + '：不提供自造或旧失效 option')
+    const save = collectButtons(root).find((b) => b.children.filter((c) => typeof c === 'string').join('').indexOf('保存设置') >= 0)
+    assert.ok(save, label + '：应能保存以清空失效旧值')
+    assert.equal(save.props.disabled, false, label + '：旧非空值按省略值参与差异计算')
+    save.props.onClick()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.deepEqual(plain(h.saved()), { workerReasoningEffort: '' }, label + '：保存必须回到省略值')
+  }
+})
+
+test('共享 Switch：受控 button[role=switch] 明确显示开/关且无打勾框；点击、空格/回车、焦点与禁用态', () => {
+  const sh = makeSwitchHarness()
+  const changes = []
+  const props = { checked: true, label: '启用多Agent协作增强', onChange: (v) => changes.push(v) }
+  let node = sh.render(props)
+  assert.equal(node.type, 'button')
+  assert.equal(node.props.type, 'button')
+  assert.equal(node.props.role, 'switch')
+  assert.equal(node.props['aria-checked'], true)
+  assert.equal(node.props['aria-label'], '启用多Agent协作增强')
+  assert.equal(node.props.disabled, false)
+  assert.equal(textOf(node), '开')
+  assert.equal(/[✓✔√☑]/.test(textOf(node)), false, '开关不使用任何打勾图形')
+  assert.equal(node.children.length, 2, '两个 aria-hidden 内层 span：色块 + 文字')
+  assert.ok(node.children.every((c) => c.type === 'span' && c.props['aria-hidden'] === true))
+  assert.match(node.props.style.background, /var\(--dsw-alias-brand-primary/)
+  assert.equal(node.props.style.color, '#fff')
+  assert.equal(node.props.style.cursor, 'pointer')
+  let inputs = []
+  walk(node, (n) => { if (n.type === 'input') inputs.push(n) })
+  assert.equal(inputs.length, 0, '自制开关不渲染原生 checkbox')
+
+  let prevented = 0
+  node.props.onClick({ preventDefault() { prevented++ } })
+  assert.deepEqual(changes, [false], '点击开→发 onChange(false)')
+  assert.equal(prevented, 1)
+
+  let off = sh.render({ checked: false, label: '自动写共享进度文件', onChange: (v) => changes.push(v) })
+  assert.equal(off.props['aria-checked'], false)
+  assert.equal(textOf(off), '关')
+  assert.equal(off.props.style.background, 'transparent')
+  assert.equal(off.props.style.borderColor, undefined)
+
+  for (const key of ['Enter', ' ', 'Spacebar', 'Space']) {
+    changes.length = 0
+    prevented = 0
+    off.props.onKeyDown({ key, preventDefault() { prevented++ } })
+    assert.deepEqual(changes, [true], key + ' 关→发 onChange(true)')
+    assert.equal(prevented, 1, key + ' 阻止页面滚动/默认行为')
+  }
+  changes.length = 0
+  prevented = 0
+  off.props.onKeyDown({ key: 'a', preventDefault() { prevented++ } })
+  assert.deepEqual(changes, [], '其他按键不切换')
+  assert.equal(prevented, 0)
+  off.props.onKeyDown({ key: 'Enter', repeat: true, preventDefault() { prevented++ } })
+  assert.deepEqual(changes, [], '按住重复事件不重复切换')
+  assert.equal(prevented, 1)
+
+  off.props.onFocus()
+  let focused = sh.render({ checked: false, label: '自动写共享进度文件', onChange: (v) => changes.push(v) })
+  assert.equal(focused.props.style.outline, '2px solid var(--dsw-alias-brand-primary, #4d6bfe)')
+  assert.equal(focused.props.style.outlineOffset, 2)
+  focused.props.onBlur()
+  let blurred = sh.render({ checked: false, label: '自动写共享进度文件', onChange: (v) => changes.push(v) })
+  assert.equal(blurred.props.style.outline, 'none')
+
+  changes.length = 0
+  const disabled = sh.render({ checked: true, label: '禁用开关', disabled: true, onChange: (v) => changes.push(v) })
+  assert.equal(disabled.props.disabled, true)
+  assert.equal(disabled.props.style.opacity, 0.45)
+  assert.equal(disabled.props.style.cursor, 'not-allowed')
+  disabled.props.onClick({ preventDefault() {} })
+  disabled.props.onKeyDown({ key: 'Enter', preventDefault() {} })
+  assert.deepEqual(changes, [], '禁用/保存中不得触发 onChange')
+})
+
+test('实验记录字段：toDraft 默认 false、仅 true 开启；buildPatch 只在布尔值变化时输出且无路径字段', () => {
+  assert.equal(api.toDraft({}).experimentRecord, false)
+  for (const value of [undefined, null, false, 0, 'true', 1, {}]) {
+    assert.equal(api.toDraft({ experimentRecord: value }).experimentRecord, false, '非 true 一律按关闭：' + String(value))
+  }
+  assert.equal(api.toDraft({ experimentRecord: true }).experimentRecord, true)
+  assert.equal(api.toDraft(settingsConfig({ experimentRecord: true })).experimentRecord, true)
+
+  const off = api.toDraft(settingsConfig())
+  const on = Object.assign({}, off, { experimentRecord: true })
+  assert.deepEqual(plain(api.buildPatch(off, off)), {}, '未变化不提交')
+  assert.deepEqual(plain(api.buildPatch(on, off)), { experimentRecord: true }, '关→开只提交一个布尔字段')
+  assert.deepEqual(plain(api.buildPatch(off, on)), { experimentRecord: false }, '开→关只提交一个布尔字段')
+  assert.deepEqual(Object.keys(api.buildPatch(on, off)), ['experimentRecord'])
+  assert.equal(Object.keys(api.buildPatch(on, off)).some((k) => /Path|path|File|file/.test(k)), false, '不新增路径字段')
+})
+
+test('设置页五个行为开关全部复用共享 Switch；实验记录与共享进度各独立草稿，重置/保存语义正确', async () => {
+  const cat = settingsCatalog()
+  let h = makeSettingsHarness(cat, settingsConfig())
+  let root = h.render()
+  const labels = ['启用多Agent协作增强', '对话中显示完整评审结论', '自动写共享进度文件', '实验记录（独立文件）', '断点续接恢复']
+  let switches = collectSwitches(h.hooked, root)
+  assert.equal(switches.length, 5, '原 4 个 checkbox + 新增实验记录，共 5 个 Switch')
+  assert.deepEqual(switches.map((s) => s.props.label), labels)
+  assert.ok(switches.every((s) => s.type === h.hooked.api.Switch), '全部复用同一个 Switch 组件')
+  assert.ok(switches.every((s) => typeof s.props.onChange === 'function'))
+  const checkboxes = []
+  walk(root, (n) => { if (n.type === 'input' && n.props.type === 'checkbox') checkboxes.push(n) })
+  assert.equal(checkboxes.length, 0, '页面不再有原生 checkbox')
+
+  const behaviorRows = cardRows(root, '行为选项')
+  assert.deepEqual(behaviorRows.map((r) => r.props.title), [
+    '对话中显示完整评审结论', '自动写共享进度文件', '实验记录（独立文件）', '断点续接恢复',
+    '最大并行子 Agent 数', '评审超时（毫秒）', '最小评审字数', '会话进度文件路径',
+  ])
+  const expRow = rowByTitle(root, '实验记录（独立文件）')
+  assert.equal(expRow.props.control.type, h.hooked.api.Switch, '实验记录行使用共享 Switch')
+  for (const token of ['EXPERIMENT-LOG.md', '.agent-team/', 'lead', '不会删除', '不占上下文', '同一工作区']) {
+    assert.ok(expRow.props.desc.includes(token), '实验记录说明应含：' + token)
+  }
+  assert.deepEqual(
+    behaviorRows.filter((r) => r.props.control && r.props.control.type === 'input' && r.props.control.props.type === 'text').map((r) => r.props.title),
+    ['会话进度文件路径'],
+    '行为选项里唯一的文本输入仍是会话进度文件路径，实验记录没有路径输入'
+  )
+  assert.deepEqual(
+    behaviorRows.filter((r) => r.props.control && r.props.control.type === 'input').map((r) => r.props.control.props.type),
+    ['number', 'number', 'number', 'text'],
+    '数值行保持数字输入，实验记录行没有 input'
+  )
+  const expSwitch = switches.find((s) => s.props.label === '实验记录（独立文件）')
+  assert.equal(expSwitch.props.checked, false, '旧配置未设置时实验记录默认关闭')
+
+  // 仅切换开关 → 只有草稿变化，未保存前不会调用 saveChanges。
+  expSwitch.props.onChange(true)
+  root = h.render()
+  switches = collectSwitches(h.hooked, root)
+  assert.equal(switches.find((s) => s.props.label === '实验记录（独立文件）').props.checked, true)
+  assert.equal(h.snapshot.value.experimentRecord, undefined, '配置值未被界面改动')
+  assert.equal(h.calls.length, 0, '切换只改草稿，不自动保存')
+  let save = buttonByText(root, '保存设置（1 处修改）')
+  assert.ok(save)
+  assert.equal(save.props.disabled, false)
+
+  // 重置 → 回到关闭，按钮回到禁用显示。
+  buttonByText(root, '重置未保存的修改').props.onClick()
+  root = h.render()
+  assert.equal(collectSwitches(h.hooked, root).find((s) => s.props.label === '实验记录（独立文件）').props.checked, false)
+  save = buttonByText(root, '保存设置')
+  assert.equal(textOf(save), '保存设置')
+  assert.equal(save.props.disabled, true)
+  assert.equal(statusNode(root), null)
+  assert.equal(h.calls.length, 0)
+
+  // 再打开并保存 → 只提交 { experimentRecord: true }，成功提示按字段标签。
+  collectSwitches(h.hooked, root).find((s) => s.props.label === '实验记录（独立文件）').props.onChange(true)
+  root = h.render()
+  save = buttonByText(root, '保存设置（1 处修改）')
+  save.props.onClick()
+  assert.equal(h.calls.length, 0, '保存先进入 busy，异步写配置')
+  await settle()
+  assert.equal(h.calls.length, 1)
+  assert.deepEqual(plain(h.saved()), { experimentRecord: true })
+  root = h.render()
+  assert.ok(textOf(statusNode(root)).startsWith('已保存 1 处修改：实验记录（独立文件）。'))
+  assert.equal(textOf(statusNode(root)).includes('项'), false)
+
+  // 五个开关逐一验证 开→关 只提交各自一个布尔字段，且都按 1 处提示。
+  const fields = [
+    ['启用多Agent协作增强', 'enabled'],
+    ['对话中显示完整评审结论', 'verbose'],
+    ['自动写共享进度文件', 'autoLog'],
+    ['实验记录（独立文件）', 'experimentRecord'],
+    ['断点续接恢复', 'resumeRoute'],
+  ]
+  for (const [label, field] of fields) {
+    const hh = makeSettingsHarness(cat, settingsConfig({ experimentRecord: true }))
+    let r = hh.render()
+    let sw = collectSwitches(hh.hooked, r).find((s) => s.props.label === label)
+    assert.equal(sw.props.checked, true, label + ' 基线应为开')
+    sw.props.onChange(false)
+    r = hh.render()
+    assert.equal(collectSwitches(hh.hooked, r).find((s) => s.props.label === label).props.checked, false, label + ' 关（草稿）')
+    const sb = buttonByText(r, '保存设置（1 处修改）')
+    assert.ok(sb, label + ' 应计 1 处修改')
+    assert.equal(sb.props.disabled, false)
+    assert.equal(hh.calls.length, 0)
+    sb.props.onClick()
+    await settle()
+    assert.deepEqual(plain(hh.saved()), { [field]: false }, label + ' 只提交一个布尔字段')
+    r = hh.render()
+    assert.ok(textOf(statusNode(r)).startsWith('已保存 1 处修改：' + label + '。'), label + ' 成功提示含字段标签')
+  }
+})
+
+test('修改处数：成对模型字段只算一处，改回原值/重置归零禁用，成功提示按实际变更字段', async () => {
+  const cat = settingsCatalog()
+
+  // 只改评审模型：provider + model 成对提交，但只算一处。
+  let h = makeSettingsHarness(cat, settingsConfig())
+  let root = h.render()
+  assert.equal(textOf(buttonByText(root, '保存设置')), '保存设置')
+  assert.equal(buttonByText(root, '保存设置').props.disabled, true, '无改动时禁用保存')
+  assert.equal(buttonByText(root, '保存设置').props.disabled, true)
+  h.rows(root)[0].props.control.props.onChange('revp :: review-next')
+  root = h.render()
+  let save = buttonByText(root, '保存设置（1 处修改）')
+  assert.ok(save, '只改评审模型 = 1 处（虽然 patch 有 provider/model 两个字段）')
+  assert.equal(save.props.disabled, false)
+  assert.equal(h.calls.length, 0)
+  save.props.onClick()
+  await settle()
+  assert.deepEqual(plain(h.saved()), { reviewProvider: 'revp', reviewModel: 'review-next' })
+  root = h.render()
+  let statusText = textOf(statusNode(root))
+  assert.ok(statusText.startsWith('已保存 1 处修改：评审模型。新设置立即生效'))
+  assert.equal(statusText.includes('项'), false)
+  assert.equal(buttonByText(root, '保存设置').props.disabled, true)
+
+  // 改回原值 → 归零并禁用。
+  h = makeSettingsHarness(cat, settingsConfig())
+  root = h.render()
+  h.rows(root)[0].props.control.props.onChange('revp :: review-next')
+  root = h.render()
+  assert.ok(buttonByText(root, '保存设置（1 处修改）'))
+  h.rows(root)[0].props.control.props.onChange('revp :: review-main')
+  root = h.render()
+  save = buttonByText(root, '保存设置')
+  assert.equal(textOf(save), '保存设置')
+  assert.equal(save.props.disabled, true)
+  assert.equal(h.calls.length, 0)
+
+  let sw = collectSwitches(h.hooked, root).find((s) => s.props.label === '启用多Agent协作增强')
+  sw.props.onChange(false)
+  root = h.render()
+  assert.ok(buttonByText(root, '保存设置（1 处修改）'), '开关改一处 = 1 处')
+  sw = collectSwitches(h.hooked, root).find((s) => s.props.label === '启用多Agent协作增强')
+  sw.props.onChange(true)
+  root = h.render()
+  assert.equal(buttonByText(root, '保存设置').props.disabled, true)
+  assert.equal(h.calls.length, 0)
+
+  // 两个控件：评审模型 + 最大并行数 = 2 处，实际提交 3 个字段。
+  h = makeSettingsHarness(cat, settingsConfig())
+  root = h.render()
+  h.rows(root)[0].props.control.props.onChange('revp :: review-next')
+  root = h.render()
+  rowByTitle(root, '最大并行子 Agent 数').props.control.props.onChange({ target: { value: '6' } })
+  root = h.render()
+  save = buttonByText(root, '保存设置（2 处修改）')
+  assert.ok(save)
+  save.props.onClick()
+  await settle()
+  assert.deepEqual(plain(h.saved()), { reviewProvider: 'revp', reviewModel: 'review-next', maxSubagents: 6 })
+  root = h.render()
+  statusText = textOf(statusNode(root))
+  assert.ok(statusText.startsWith('已保存 2 处修改：评审模型、最大并行子 Agent 数。新设置立即生效'))
+  assert.equal(statusText.includes('项'), false)
+
+  // 四种不同逻辑控件（开关 / 模式 / 数字 / 路径）各算一处，共 4 处。
+  h = makeSettingsHarness(cat, settingsConfig())
+  root = h.render()
+  collectSwitches(h.hooked, root).find((s) => s.props.label === '启用多Agent协作增强').props.onChange(false)
+  root = h.render()
+  rowByTitle(root, '工作模式').props.control.props.onChange({ target: { value: 'advice' } })
+  root = h.render()
+  rowByTitle(root, '最大并行子 Agent 数').props.control.props.onChange({ target: { value: '6' } })
+  root = h.render()
+  rowByTitle(root, '会话进度文件路径').props.control.props.onChange({ target: { value: 'custom/PROGRESS.md' } })
+  root = h.render()
+  save = buttonByText(root, '保存设置（4 处修改）')
+  assert.ok(save)
+  save.props.onClick()
+  await settle()
+  assert.deepEqual(plain(h.saved()), { enabled: false, mode: 'advice', maxSubagents: 6, progressFile: 'custom/PROGRESS.md' })
+  root = h.render()
+  statusText = textOf(statusNode(root))
+  assert.ok(statusText.startsWith('已保存 4 处修改：启用多Agent协作增强、工作模式、最大并行子 Agent 数、会话进度文件路径。'))
+})
+
+test('修改处数映射：15 个逻辑控件覆盖全部字段，角色 provider+model 成对折叠，自动规范化不计入', () => {
+  const base = api.toDraft(settingsConfig())
+  const changed = Object.assign({}, base, {
+    enabled: false, mode: 'advice',
+    review: 'revp :: review-next', orchestrator: 'orgp :: orch-next', worker: 'prov :: plain',
+    workerReasoningEffort: 'low', verbose: false, autoLog: false, experimentRecord: true, resumeRoute: false,
+    maxSubagents: 6, reviewTimeoutMs: 50000, minReviewChars: 5, progressFile: 'custom.md', skipPatterns: 'secret',
+  })
+  const patch = api.buildPatch(changed, base)
+  assert.deepEqual(Object.keys(patch), [
+    'enabled', 'mode', 'reviewProvider', 'reviewModel', 'orchestratorProvider', 'orchestratorModel',
+    'workerProvider', 'workerModel', 'workerReasoningEffort', 'verbose', 'autoLog', 'experimentRecord',
+    'resumeRoute', 'maxSubagents', 'reviewTimeoutMs', 'minReviewChars', 'progressFile', 'skipPatterns',
+  ])
+  const places = api.describeChangedPlaces(patch, true)
+  assert.equal(places.length, 15, '18 个实际字段折叠成 15 个用户可见逻辑控件')
+  assert.deepEqual(plain(places.map((p) => p.label)), [
+    '启用多Agent协作增强', '工作模式', '评审模型', '编排模型', '工作模型', '子 Agent 思考等级',
+    '对话中显示完整评审结论', '自动写共享进度文件', '实验记录（独立文件）', '断点续接恢复',
+    '最大并行子 Agent 数', '评审超时（毫秒）', '最小评审字数', '会话进度文件路径', '跳过评审的文本规则',
+  ])
+  assert.deepEqual(plain(places.find((p) => p.key === 'review').fields), ['reviewProvider', 'reviewModel'])
+  assert.deepEqual(plain(places.find((p) => p.key === 'orchestrator').fields), ['orchestratorProvider', 'orchestratorModel'])
+  assert.deepEqual(plain(places.find((p) => p.key === 'worker').fields), ['workerProvider', 'workerModel'])
+  assert.equal(api.describeChangedPlaces(patch, false).length, 14, '非用户改动时思考等级不计入')
+  assert.equal(api.describeChangedPlaces({ workerReasoningEffort: '' }, false).length, 0, '自动规范化补丁单独出现时不算修改处')
+  assert.deepEqual(plain(api.describeChangedPlaces({ workerReasoningEffort: '' }, true).map((p) => p.key)), ['workerReasoningEffort'])
+  assert.equal(api.fieldDisplayName('reviewProvider'), '评审模型的提供方（reviewProvider）')
+  assert.equal(api.fieldDisplayName('reviewModel'), '评审模型的模型名（reviewModel）')
+})
+
+test('思考等级自动规范化不计入修改处数，成功提示另句说明；显式选择/清空各算一处', async () => {
+  const cat = settingsCatalog()
+  const assertNoZeroSaveButton = (page) => {
+    assert.deepEqual(plain(collectButtons(page).map(textOf).filter((t) => t.includes('保存设置（0 处修改）'))), [], '不得出现 0 处修改的保存按钮')
+  }
+
+  // 旧失效值：实际只待自动规范化，按钮使用专用文案且可保存；不再出现“0 处修改”。
+  let h = makeSettingsHarness(cat, settingsConfig({ workerModel: 'plain', workerReasoningEffort: 'max' }))
+  let root = h.render()
+  let effortRow = rowByTitle(root, '子 Agent 思考等级')
+  assert.equal(effortRow.props.control.props.value, '')
+  assert.equal(effortRow.props.control.props.disabled, true)
+  let save = buttonByText(root, '保存设置（仅自动规范化）')
+  assert.ok(save)
+  assert.equal(save.props.disabled, false, '旧值待清理时仍可保存')
+  assertNoZeroSaveButton(root)
+  assert.ok(textOf(root).includes('自动规范化，不计入修改处数'))
+  save.props.onClick()
+  await settle()
+  assert.deepEqual(plain(h.saved()), { workerReasoningEffort: '' })
+  root = h.render()
+  let statusText = textOf(statusNode(root))
+  assert.equal(statusText, '已保存。同时将失效的思考等级重置为跟随模型默认。新设置立即生效，用于之后的评审与路由。')
+  assert.equal(/\d+ 处修改/.test(statusText), false)
+
+  // 旧失效值 + 用户改一个开关：只算 1 处，但实际 patch 同时带 workerReasoningEffort 的规范化。
+  h = makeSettingsHarness(cat, settingsConfig({ workerModel: 'plain', workerReasoningEffort: 'max' }))
+  root = h.render()
+  collectSwitches(h.hooked, root).find((s) => s.props.label === '启用多Agent协作增强').props.onChange(false)
+  root = h.render()
+  save = buttonByText(root, '保存设置（1 处修改）')
+  assert.ok(save)
+  assert.equal(save.props.disabled, false)
+  save.props.onClick()
+  await settle()
+  assert.deepEqual(plain(h.saved()), { enabled: false, workerReasoningEffort: '' })
+  root = h.render()
+  statusText = textOf(statusNode(root))
+  assert.ok(statusText.startsWith('已保存 1 处修改：启用多Agent协作增强。同时将失效的思考等级重置为跟随模型默认。新设置立即生效'))
+  assert.equal(statusText.includes('2 处修改'), false)
+
+  // 从支持 high 的模型切到不支持 reasoning 的模型：规范化不算用户改动，只算“工作模型”1 处。
+  h = makeSettingsHarness(cat, settingsConfig({ workerReasoningEffort: 'high' }))
+  root = h.render()
+  effortRow = rowByTitle(root, '子 Agent 思考等级')
+  assert.equal(effortRow.props.control.props.value, 'high')
+  assert.equal(effortRow.props.control.props.disabled, false)
+  h.rows(root)[2].props.control.props.onChange('prov :: plain')
+  root = h.render()
+  effortRow = rowByTitle(root, '子 Agent 思考等级')
+  assert.equal(effortRow.props.control.props.value, '')
+  assert.equal(effortRow.props.control.props.disabled, true)
+  save = buttonByText(root, '保存设置（1 处修改）')
+  assert.ok(save, '切换后失效的思考等级自动规范化不计入处数')
+  save.props.onClick()
+  await settle()
+  assert.deepEqual(plain(h.saved()), { workerProvider: 'prov', workerModel: 'plain', workerReasoningEffort: '' })
+  root = h.render()
+  statusText = textOf(statusNode(root))
+  assert.ok(statusText.startsWith('已保存 1 处修改：工作模型。同时将失效的思考等级重置为跟随模型默认。新设置立即生效'))
+  assert.equal(statusText.includes('2 处修改'), false)
+
+  // 从失效旧值切到支持该值的模型：只改工作模型 1 处，思考等级恢复原值无需规范化说明。
+  h = makeSettingsHarness(cat, settingsConfig({ workerModel: 'plain', workerReasoningEffort: 'high' }))
+  root = h.render()
+  assert.equal(rowByTitle(root, '子 Agent 思考等级').props.control.props.value, '')
+  h.rows(root)[2].props.control.props.onChange('prov :: dyn')
+  root = h.render()
+  assert.equal(rowByTitle(root, '子 Agent 思考等级').props.control.props.value, 'high')
+  save = buttonByText(root, '保存设置（1 处修改）')
+  assert.ok(save)
+  save.props.onClick()
+  await settle()
+  assert.deepEqual(plain(h.saved()), { workerProvider: 'prov', workerModel: 'dyn' })
+  root = h.render()
+  statusText = textOf(statusNode(root))
+  assert.ok(statusText.startsWith('已保存 1 处修改：工作模型。新设置立即生效'))
+  assert.equal(statusText.includes('同时将失效'), false)
+
+  // 用户显式改选真实等级 / 显式选回“跟随模型默认”：各算 1 处，不附带自动规范化说明。
+  for (const [from, to] of [['high', 'low'], ['high', '']]) {
+    h = makeSettingsHarness(cat, settingsConfig({ workerReasoningEffort: from }))
+    root = h.render()
+    rowByTitle(root, '子 Agent 思考等级').props.control.props.onChange({ target: { value: to } })
+    root = h.render()
+    assert.equal(rowByTitle(root, '子 Agent 思考等级').props.control.props.value, to)
+    save = buttonByText(root, '保存设置（1 处修改）')
+    assert.ok(save, '显式选择「' + to + '」应计 1 处')
+    save.props.onClick()
+    await settle()
+    assert.deepEqual(plain(h.saved()), { workerReasoningEffort: to })
+    root = h.render()
+    statusText = textOf(statusNode(root))
+    assert.ok(statusText.startsWith('已保存 1 处修改：子 Agent 思考等级。新设置立即生效'))
+    assert.equal(statusText.includes('同时将失效'), false)
+  }
+
+  // 显式改动后再改回原等级 → 归零禁用。
+  h = makeSettingsHarness(cat, settingsConfig({ workerReasoningEffort: 'high' }))
+  root = h.render()
+  rowByTitle(root, '子 Agent 思考等级').props.control.props.onChange({ target: { value: 'low' } })
+  root = h.render()
+  assert.ok(buttonByText(root, '保存设置（1 处修改）'))
+  rowByTitle(root, '子 Agent 思考等级').props.control.props.onChange({ target: { value: 'high' } })
+  root = h.render()
+  assert.equal(buttonByText(root, '保存设置').props.disabled, true)
+  assert.equal(h.calls.length, 0)
+
+  // 普通显式修改后点重置：回到同一基线，真正没有待保存内容，归零禁用。
+  rowByTitle(root, '子 Agent 思考等级').props.control.props.onChange({ target: { value: 'low' } })
+  root = h.render()
+  assert.ok(buttonByText(root, '保存设置（1 处修改）'))
+  buttonByText(root, '重置未保存的修改').props.onClick()
+  root = h.render()
+  assert.equal(buttonByText(root, '保存设置').props.disabled, true)
+  assert.equal(h.calls.length, 0)
+
+  // 旧失效值基线下临时改一项再改回：用户修改归零，但规范化仍待保存，按钮回到专用文案。
+  h = makeSettingsHarness(cat, settingsConfig({ workerModel: 'plain', workerReasoningEffort: 'max' }))
+  root = h.render()
+  collectSwitches(h.hooked, root).find((s) => s.props.label === '启用多Agent协作增强').props.onChange(false)
+  root = h.render()
+  assert.ok(buttonByText(root, '保存设置（1 处修改）'))
+  collectSwitches(h.hooked, root).find((s) => s.props.label === '启用多Agent协作增强').props.onChange(true)
+  root = h.render()
+  save = buttonByText(root, '保存设置（仅自动规范化）')
+  assert.ok(save)
+  assert.equal(save.props.disabled, false)
+  assertNoZeroSaveButton(root)
+  assert.equal(h.calls.length, 0)
+
+  // 旧失效值基线下重置普通草稿：仅剩自动规范化，仍用专用文案可保存，不误归零或显示 0 处。
+  collectSwitches(h.hooked, root).find((s) => s.props.label === '启用多Agent协作增强').props.onChange(false)
+  root = h.render()
+  assert.ok(buttonByText(root, '保存设置（1 处修改）'))
+  buttonByText(root, '重置未保存的修改').props.onClick()
+  root = h.render()
+  save = buttonByText(root, '保存设置（仅自动规范化）')
+  assert.ok(save)
+  assert.equal(save.props.disabled, false)
+  assertNoZeroSaveButton(root)
+  assert.equal(h.calls.length, 0)
+
+  // 自动规范化保存失败：专用文案与自动规范化说明保持，按钮恢复可重试。
+  h = makeSettingsHarness(cat, settingsConfig({ workerModel: 'plain', workerReasoningEffort: 'max' }), {
+    save: async () => ({ ok: false, error: '写入被拒绝' }),
+  })
+  root = h.render()
+  buttonByText(root, '保存设置（仅自动规范化）').props.onClick()
+  await settle()
+  root = h.render()
+  assert.equal(textOf(statusNode(root)), '保存失败：写入被拒绝')
+  save = buttonByText(root, '保存设置（仅自动规范化）')
+  assert.ok(save)
+  assert.equal(save.props.disabled, false)
+  assert.ok(textOf(root).includes('自动规范化，不计入修改处数'))
+  assert.equal(h.calls.length, 1)
+
+  // busy 时文案仍为“保存中…”，优先于专用文案；完成后提交规范化补丁。
+  let releaseSpecial
+  const specialGate = new Promise((resolve) => { releaseSpecial = resolve })
+  h = makeSettingsHarness(cat, settingsConfig({ workerModel: 'plain', workerReasoningEffort: 'max' }), {
+    save: () => specialGate.then(() => ({ ok: true })),
+  })
+  root = h.render()
+  buttonByText(root, '保存设置（仅自动规范化）').props.onClick()
+  root = h.render()
+  assert.equal(buttonByText(root, '保存中…').props.disabled, true)
+  assert.equal(buttonByText(root, '保存设置（仅自动规范化）'), undefined)
+  releaseSpecial()
+  await settle()
+  assert.deepEqual(plain(h.saved()), { workerReasoningEffort: '' })
+})
+
+test('保存过程：busy 禁用全部控件并显示保存中；失败保留草稿，重置清空状态；saveChanges 按实际字段报告部分失败', async () => {
+  // busy：保存 promise 未决时控件全部禁用，按钮显示「保存中…」。
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  let h = makeSettingsHarness(settingsCatalog(), settingsConfig(), { save: () => gate.then(() => ({ ok: true })) })
+  let root = h.render()
+  collectSwitches(h.hooked, root).find((s) => s.props.label === '启用多Agent协作增强').props.onChange(false)
+  root = h.render()
+  let save = buttonByText(root, '保存设置（1 处修改）')
+  assert.ok(save)
+  save.props.onClick()
+  root = h.render()
+  let busy = buttonByText(root, '保存中…')
+  assert.ok(busy)
+  assert.equal(busy.props.disabled, true)
+  assert.ok(collectSwitches(h.hooked, root).every((s) => s.props.disabled === true), 'busy 时全部开关禁用')
+  assert.equal(rowByTitle(root, '最大并行子 Agent 数').props.control.props.disabled, true, 'busy 时数字输入禁用')
+  assert.equal(rowByTitle(root, '会话进度文件路径').props.control.props.disabled, true, 'busy 时路径输入禁用')
+  assert.equal(buttonByText(root, '重置未保存的修改').props.disabled, true, 'busy 时重置禁用')
+  release()
+  await settle()
+  await settle()
+  root = h.render()
+  assert.ok(textOf(statusNode(root)).startsWith('已保存 1 处修改：启用多Agent协作增强。'))
+  assert.equal(buttonByText(root, '保存设置').props.disabled, true)
+
+  // 整次失败：失败文案原样展示，草稿保留可重试；重置清空状态与草稿。
+  h = makeSettingsHarness(settingsCatalog(), settingsConfig(), { save: async () => ({ ok: false, error: '网络断开' }) })
+  root = h.render()
+  collectSwitches(h.hooked, root).find((s) => s.props.label === '启用多Agent协作增强').props.onChange(false)
+  root = h.render()
+  buttonByText(root, '保存设置（1 处修改）').props.onClick()
+  await settle()
+  root = h.render()
+  assert.equal(textOf(statusNode(root)), '保存失败：网络断开')
+  assert.equal(buttonByText(root, '保存设置（1 处修改）').props.disabled, false)
+  assert.equal(collectSwitches(h.hooked, root).find((s) => s.props.label === '启用多Agent协作增强').props.checked, false, '失败后草稿保留')
+  assert.equal(h.calls.length, 1)
+  buttonByText(root, '重置未保存的修改').props.onClick()
+  root = h.render()
+  assert.equal(collectSwitches(h.hooked, root).find((s) => s.props.label === '启用多Agent协作增强').props.checked, true, '重置回原值')
+  assert.equal(statusNode(root), null)
+  assert.equal(buttonByText(root, '保存设置').props.disabled, true)
+
+  // saveChanges 真实逻辑：第一字段成功、第二字段被拒绝 → 明确哪半已保存/未保存/后续未提交。
+  let calls = []
+  let face = makeSaveChangesFace((key, value) => { calls.push([key, value]); return key !== 'reviewModel' })
+  let result = await face.saveChanges({ reviewProvider: 'revp', reviewModel: 'review-next', maxSubagents: 6 })
+  assert.equal(result.ok, false)
+  assert.equal(result.field, 'reviewModel')
+  assert.equal(result.saved, 1)
+  assert.deepEqual(plain(result.savedFields), ['reviewProvider'])
+  assert.deepEqual(plain(result.pendingFields), ['maxSubagents'])
+  assert.deepEqual(plain(calls), [['reviewProvider', 'revp'], ['reviewModel', 'review-next']], '失败字段之后的字段不得继续写')
+  for (const piece of [
+    '已保存字段：评审模型的提供方（reviewProvider）',
+    '未保存字段：评审模型的模型名（reviewModel），未被接受',
+    '后续未提交字段：最大并行子 Agent 数（maxSubagents）',
+    '请检查后重试',
+  ]) assert.ok(result.error.includes(piece), '部分失败说明应含：' + piece)
+  assert.equal(result.error.includes('项'), false)
+  assert.equal(result.error.includes('处修改'), false)
+
+  // 第二字段抛异常 → 同样包装成字段级原因，且不继续提交后续字段。
+  calls = []
+  face = makeSaveChangesFace((key) => { calls.push(key); if (key === 'reviewProvider') return true; throw new Error('校验崩溃') })
+  result = await face.saveChanges({ reviewProvider: 'revp', reviewModel: 'review-next', maxSubagents: 6 })
+  assert.equal(result.ok, false)
+  assert.equal(result.field, 'reviewModel')
+  assert.deepEqual(plain(result.savedFields), ['reviewProvider'])
+  assert.deepEqual(plain(result.pendingFields), ['maxSubagents'])
+  assert.ok(result.error.includes('未保存字段：评审模型的模型名（reviewModel），保存时出错：校验崩溃'))
+  assert.deepEqual(plain(calls), ['reviewProvider', 'reviewModel'])
+
+  // 第一字段就失败 → 尚未保存任何字段，后续字段全部未提交。
+  calls = []
+  face = makeSaveChangesFace((key) => { calls.push(key); return false })
+  result = await face.saveChanges({ reviewProvider: 'revp', reviewModel: 'review-next' })
+  assert.equal(result.ok, false)
+  assert.equal(result.field, 'reviewProvider')
+  assert.equal(result.saved, 0)
+  assert.deepEqual(plain(result.savedFields), [])
+  assert.deepEqual(plain(result.pendingFields), ['reviewModel'])
+  assert.ok(result.error.includes('尚未保存任何字段'))
+  assert.ok(result.error.includes('未保存字段：评审模型的提供方（reviewProvider），未被接受'))
+  assert.ok(result.error.includes('后续未提交字段：评审模型的模型名（reviewModel）'))
+  assert.deepEqual(plain(calls), ['reviewProvider'])
+
+  // 全部成功 → 正常返回值。
+  calls = []
+  face = makeSaveChangesFace((key) => { calls.push(key); return true })
+  result = await face.saveChanges({ reviewProvider: 'revp', reviewModel: 'review-next', maxSubagents: 6 })
+  assert.deepEqual(plain(result), { ok: true, saved: 3, savedFields: ['reviewProvider', 'reviewModel', 'maxSubagents'] })
+  assert.deepEqual(plain(calls), ['reviewProvider', 'reviewModel', 'maxSubagents'])
+
+  // 设置页接到真实 saveChanges 的部分失败结果：状态区展示字段级原因并保留可重试草稿；重置清空。
+  const partialFace = makeSaveChangesFace((key) => key !== 'reviewModel')
+  h = makeSettingsHarness(settingsCatalog(), settingsConfig(), { save: partialFace.saveChanges })
+  root = h.render()
+  h.rows(root)[0].props.control.props.onChange('revp :: review-next')
+  root = h.render()
+  rowByTitle(root, '最大并行子 Agent 数').props.control.props.onChange({ target: { value: '6' } })
+  root = h.render()
+  save = buttonByText(root, '保存设置（2 处修改）')
+  assert.ok(save)
+  save.props.onClick()
+  await settle()
+  root = h.render()
+  let statusText = textOf(statusNode(root))
+  assert.ok(statusText.startsWith('保存失败：已保存字段：评审模型的提供方（reviewProvider）；未保存字段：评审模型的模型名（reviewModel），未被接受'))
+  assert.ok(statusText.includes('后续未提交字段：最大并行子 Agent 数（maxSubagents）'))
+  assert.equal(statusText.includes('项'), false)
+  assert.equal(statusText.includes('处修改'), false)
+  assert.ok(statusText.includes('请检查后重试'))
+  save = buttonByText(root, '保存设置（2 处修改）')
+  assert.ok(save, '部分失败后草稿仍保留，可按原处数重试')
+  assert.equal(save.props.disabled, false)
+  assert.equal(h.calls.length, 1)
+  buttonByText(root, '重置未保存的修改').props.onClick()
+  root = h.render()
+  assert.equal(statusNode(root), null)
+  assert.equal(buttonByText(root, '保存设置').props.disabled, true)
 })

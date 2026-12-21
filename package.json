@@ -1,6 +1,6 @@
 {
   "name": "dsh-Better-Agents-Collaboration",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "多Agent协作增强（DeepSeek Harness Desktop 插件）：每个新任务先由评审模型（默认 Pro 级）评审是否需要多 Agent 协作；L0 沿用当前模型，L1 交给工作模型（默认 Flash 级）单干，L2 交给编排模型（默认 Pro 级）拆分并分派子 Agent。评审结论与分工以只读结果卡呈现，不追加用户消息；设置页可配置三档角色模型与行为选项，右侧边栏提供多Agent分工面板。",
   "type": "module",
   "main": "./index.mjs",

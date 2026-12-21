@@ -1,6 +1,6 @@
 # dsh-Better-Agents-Collaboration · 技术细节（DETAIL）
 
-> **版本说明（2026-12-16）**：项目尚未正式发布，版本统一重置为 1.0.0。本文 §10.6–§10.10 及后续章节标题中的 v1.3.1–v1.3.6 为开发期内部迭代编号，已全部并入 1.0.0 基线，仅作留档。之后小更新修订位 +1（1.0.1、1.0.2…），大更新（架构改动等）次版本位 +1（1.1.0，其后 1.1.1、1.1.2…）。版本号一律完整显示三段并保留两个小数点，不省略第二个点。
+> **版本说明（2026-12-16）**：项目当时尚未正式发布，版本统一重置为 1.0.0。本文 §10.6–§10.10 及后续章节标题中的 v1.3.1–v1.3.6 为开发期内部迭代编号，已全部并入 1.0.0 基线，仅作留档。之后小更新修订位 +1（1.0.1、1.0.2…），大更新（架构改动等）次版本位 +1（1.1.0，其后 1.1.1、1.1.2…）。版本号一律完整显示三段并保留两个小数点，不省略第二个点。
 
 面向维护者：本文档保留 v1.0.0 的历史实现依据、关键时序、实测情况与限制，并记录 v1.01 的独立评审结果卡与动态路由上下文。运行环境：DeepSeek Harness Desktop 0.3.0-rc.2（Electron 44），实现核对的内核源码位于安装包 `resources/app.asar/dsh/node_modules/@deepseek-ai/`。
 
@@ -352,3 +352,41 @@ v1.0.0 把路由结论/执行指令作为两条 `role=user, source.kind=better-a
 - L2 编排指令（`index.mjs:826`）要求主 Agent 以 `workerProvider` / `workerModel`（profile 现配置 `deepseek-official` / `deepseek-flash`）显式派发；Host 设置开启且列表包含这两个值后，子 Agent 才真正使用轻量工作模型，Token 消耗回到预期。
 - 验证方式（重启 DSH Desktop 后）：主会话调用 `list_subagent_models` 应列出 `deepseek-official — DeepSeek API`；`list_subagent_models(provider=deepseek-official)` 应列出 `deepseek-v4-pro` 与 `deepseek-flash`；L2 派发不再报 `MODEL_ROUTE_NOT_ALLOWED`。
 - 约束备忘：`allowedModels` 的 provider id 必须与运行中注册的渠道 id 精确一致；渠道 id 变更（如 `ds4` → `deepseek-official`）后此设置会静默失效，表现为上述两个症状而非配置报错。
+
+## 17. v1.0.2：进度区滑动保留、独立实验记录与设置页开关/处数计数（2026-12-21）
+
+### 17.1 版本与范围
+
+- 本轮把 2026-12-21 批准的三项修改落到插件工作副本并纳入 1.0.2 发布；发布前草稿版本已统一回拨为 **1.0.2**（三段号；增量功能与交互修复，无架构改动），早期草稿的错误标号不再使用。本次文档回拨未修改真实配置，也未提交、打 tag、推送或重载；这些发布操作由后续发布分工执行。
+- 实现与测试由实施/复核分工完成；文档登记同步 README、CHANGELOG、`package.json` 与本文件。新增测试均在既有 `test/host.test.mjs`、`test/client.test.mjs` 中，没有新增依赖或锁文件变更。
+
+### 17.2 进度区滑动保留（约定，不是插件自动截断）
+
+- `ensureProgressFile`（`index.mjs:630-658`）在新建进度模板中写入滑动保留提示；`buildInstruction`（`:1251-1312`）把规则放入真实注入的 L2 指令。L2 提示词约定：进度区任一时刻只保留仍在运行的子 Agent 的 `[subagent/start]` 加最近一条终态（`[subagent/end]` 或 lead 最新一条【最新进展】快照）；运行中的 start 永不删除。
+- 只有 lead 执行清理：先用精确 `edit` 写入新记录/快照并读回确认，再对当前正文中唯一、连续、逐字一致的字面片段清理旧条目；只清进度区的 `###` 条目，不改进度文件头部、说明、元信息、分工表、产物索引或插件归档标记。确需留档时由 lead 委派子 Agent 写入同会话 `archive/` 并核对，lead 自身不读写 `archive/`（L2 闸门硬拒）。
+- 子 Agent 任务描述要求只回报、不清理、不写长报告；需要里程碑用短模板 `### 【最新进展】<角色>`（时间、状态、摘要 ≤300 字符、证据、可选下一步），最终回复 ≤220 字符；插件 `onSubEnd` 自动追加的 `[subagent/end]` 摘要仍截 220 字符。lead 快照含带时区的 ISO 8601 时间、状态、≤300 字摘要、证据路径。
+- 未改 `compactProgressFile` / 阈值归档行为与 `progressMaxChars`（60000）/ `progressMaxEntries`（24）默认值；已有 `PROGRESS.md` 不会被插件自动清理。该约定是否被真实模型稳定执行需端到端验收。
+
+### 17.3 独立实验记录与白名单/硬拒绝边界
+
+- **配置与路径**：`Config`（`index.mjs:49-72`）共 21 个 `.volatile()` 字段，新增 `experimentRecord: z.boolean().default(false)`（`:61`）；固定相对路径 `EXPERIMENT_LOG_REL='.agent-team/EXPERIMENT-LOG.md'`（`:43`），按工作区 cwd 解析、不含 sessionId，无设置项路径输入。
+- **生命周期**：`ensureExperimentLogFile`（`:669-695`）在开关开启时由主会话 `handlePreStep`（`:1689-1693`）调用；已有文件原样返回；否则递归 `mkdirSync` 后以 `writeFileSync(..., { flag: 'wx' })` 排他新建表头（`# 实验记录`、项目路径、UTC ISO 开始时间、七列表头与分隔行）。`EEXIST` 视为已存在，其他异常被捕获并记录调试信息，不阻塞会话；子 Agent 或被跳过的消息不创建文件。热开启时规则可在后续上下文刷新立即出现，但文件在下一次主会话任务才初始化，规则提醒模型不要假定尚未存在的文件已创建。
+- **规则注入**：`experimentRuleText`（`:1316-1335`）只在开启且非子 Agent 的模型上下文拼接；`routeContextText`（`:1929-1960`）附加到 L2 lead 或普通 lead 上下文，不原地改写或持久化 `entry.modelText`；关闭后停止附加，不创建/注入/占上下文，已有文件不删。
+- **表头/记录口径**：表头七列 `时间 | 编号 | 目的/假设 | 条件/改动 | 结果（关键数值） | 结论 | 证据`；实际实验每次一行，成功/失败/作废均如实记，未做实验不写行；`E01` 起递增，作废编号不复用；时间含时区（表头由创建时的 UTC `Z` 表示）；只记关键数值、结论、证据路径，不灌长日志；A/B 对照只改一个变量。实验细节只写本文件，优先精确追加/订正，不覆盖删除旧实验，不写入共享进度；旧 `PROGRESS.md` 中实验段不自动迁移。开关只管实验记录，复盘照常。
+- **L2 严格白名单**：`resolveL2AllowedTarget`（`:1984-1998`）只接受当前会话 `progressPath`，以及开启 `experimentRecord` 时 cwd 对应的固定实验记录路径；均用 `path.resolve(cwd, target)` 归一化后精确比较（Windows 下经 `sameResolvedPath` 忽略大小写）。没有 `archive/` 分支——旧档、本轮留档、目录/子目录、大小写/斜杠/路径遍历变体全部回落到拒绝。闸门在 `onToolsPreExecute`（`:2095-2099`）按上述函数判定，拒绝原因 `L2_DENY_REASON`（`:1973`）说明仅允许当前 `PROGRESS.md` 与开启时的实验记录。PTC 最外层 `run_code` 仍只作承载桥，内层 `tools.*` 重新过同一闸门；根 `run_code` 的完整 Node 能绕过工具层，不是安全隔离，闸门异常仍 fail-open。
+- **子 Agent 直写硬保护（独立于 L2 与开关）**：`onToolsPreExecute` 先走 L2 判定（子 Agent 返回 null），再走 `subagentExperimentWriteDecision`（`:2020-2035`）。仅当插件启用、会话 `header.origin === 'subagent'` 且工具为 `write` / `edit` / `apply_patch` 时检查：`write` / `edit` 取 `args.file_path`；`apply_patch` 从 `args.input`（缺省取 `args.patch`）解析 `*** Add File:`、`*** Update File:`、`*** Delete File:`、`*** Move to:` 的全部头（`resolvedWriteTargets`，`:2003-2018`）；按该子会话 cwd 归一化并与固定实验记录精确比较，任一目标命中即 hard deny **整个调用**（`:1971-1972` 定义工具集/原因，`:2102-2106` 调用顺序）。保护**在 `experimentRecord=false` 时也生效**，所以子 Agent 无法借插件开关关闭直写实验记录；不影响主会话、代码或其他文件、共享 `PROGRESS.md`。
+- **边界**：直写保护只覆盖上述三个声明式工具的显式目标，不解析/拦截 `pwsh`、`run_code`（包括直接 Node API 写文件），不硬拦子 Agent 的 `read`（仅提示词要求只回报、不读写），不防符号链接/硬链接/畸形别名；并发追加未验证。README 同时记录开关默认值、开启方法、文件位置、写法与这些限制。
+
+### 17.4 设置页统一开关与保存处数计数（`client.js`）
+
+- 21 个 Config 字段中，设置页保存表单可见 18 个字段：三行角色模型各折叠 provider+model 为 1 处，共 3 处；其余 12 个逻辑控件各 1 处，共 15 个逻辑控件。`progressMaxChars`、`progressMaxEntries`、`reviewHistoryTurns` 为 Host 字段，不在表单渲染。`PLACE_DEFS`（`client.js:257-273`）按控件列标签；`toDraft`（`:154`）把 `experimentRecord` 缺省为 `false`，`buildPatch`（`:180`）仅在其布尔值变化时提交。
+- `Switch`（`:347-383`）统一为受控 `button[type="button"][role="switch"]`，设置 `aria-checked`、`aria-label`、原生 `disabled`，点击/Enter/Space（忽略 repeat）切换，带焦点样式，内层仅色块与「开/关」文字，无勾选图形。五个实例在 `:719`（启用）、`:747`（显示完整评审结论）、`:752`（自动写共享进度文件）、`:757`（实验记录）、`:762`（断点续接恢复）；所有编辑仍先入草稿，点「保存设置」才写入。
+- 脏状态计数（`:594-603`、`:625-641`）：`buildPatch(currentForSave, baseline)` 生成真实变化；`describeChangedPlaces` 把角色模型的 provider/model 半项合计为 0 或 1 处（故每行最多 1 处），其余控件每个 1 处，合计最多 15 处；`effortUserChanged` 跟踪用户是否实际改过 `workerReasoningEffort`。若仅失效等级会被自动规范化，则它不计处数；用户同时改了其它项时，规范化也不计入 N。
+- 按钮文案（`:819`）：无待保存项 → 禁用的「保存设置」；仅自动规范化 → 可点击的「保存设置（仅自动规范化）」并提示「保存时将失效的思考等级重置为跟随模型默认（自动规范化，不计入修改处数）。」；其他待保存 → 「保存设置（N 处修改）」；提交中 → 「保存中…」。保存成功文案（`:629-638`）：真实改动 `N>0` 显示 `已保存 N 处修改：<标签>。`，仅规范化显示 `已保存。` 加「同时将失效的思考等级重置为跟随模型默认。」，末尾附「新设置立即生效，用于之后的评审与路由。」。
+- 失败文案：`saveChanges`（`:1704-1742`）逐字段 `form.set`，失败时返回 `{ ok:false, error, saved, savedFields, field, pendingFields }`；界面按真实字段名输出 `已保存字段：…` 或 `尚未保存任何字段`、`未保存字段：字段名，原因`、可选 `后续未提交字段：…`、`请检查后重试`，不再把 3 个字段称作 3 处。改回基线值后该字段清除待保存态；保存成功或失败后草稿以未提交字段为准。
+
+### 17.5 验证、修复闭环与残余未测（2026-12-21）
+
+- 初版独立复核定位 4 个具体问题：① `archive/` 旧分支导致 L2 白名单不严格；② 子 Agent 可直写实验记录；③ 热开启时规则误称文件已创建；④ 仅自动规范化仍显示「保存设置（0 处修改）」。修复后独立复核复验全部关闭：白名单严格精确、子 Agent 直写声明式工具硬拒并明示边界、热开启措辞与下一次主会话任务初始化一致、仅自动规范化按钮专用文案且不计处数。
+- 本地 Node v24.21.0 发布前最终复验（清理后）：`node --check index.mjs`、`node --check client.js` 通过；`node --test test/host.test.mjs test/client.test.mjs test/resume.test.mjs test/usage.test.mjs` → **tests 115 / pass 115 / fail 0 / cancelled 0 / skipped 0 / todo 0**（Client 26 项，其余为 Host、resume、usage）；`git diff --check` 通过。同步 A/B 实验专用的测试后门及其专属测试、夹具已在发布前移除，当前版本不提供测试旁路；早期草稿的旧总数包含该后门用例，已作废，最终以本节的 115 项为准。无新增依赖、锁文件或产物；本次文档回拨只改文档与清单，未提交、未打 tag、未推送、未重载。
+- 残余未测：真实 DSH Desktop / Chromium 下五个 `role=switch` 的视觉、鼠标与键盘焦点、真实配置保存/部分失败提示/热重载；真实模型对滑动清理、留档委派、实验记录写法的遵循；非 Windows 实跑；多子 Agent/多进程并发追加与编辑。子 Agent 直写保护明确不是全文件系统隔离（见 §17.3）。以上需用户重载插件后在真实界面与真实任务中验收。
